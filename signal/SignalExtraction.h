@@ -54,12 +54,23 @@ public:
   };
   struct PairInputPaths {
     HistogramInputPath sePM, sePP, seMM, mePM, mePP, meMM;
+
+    static PairInputPaths ForCut(const TString &tag);
+
+    std::array<const HistogramInputPath *, 6> Channels() const
+    {
+      return {&sePM, &sePP, &seMM, &mePM, &mePP, &meMM};
+    }
   };
 
   struct EfficiencyResult {
     double generated = 0., generatedError = 0.;
     double reconstructed = 0., reconstructedError = 0.;
     double efficiency = 0., efficiencyError = 0.;
+  };
+
+  struct PtCount {
+    double low, high, raw, error;
   };
 
   struct FitResult {
@@ -72,6 +83,8 @@ public:
     std::array<double, 9> value{}, error{};
     // Keep A, sigma=0, delta=0 slots for compatibility with persisted fit results.
     std::array<double, 3> templateParameters{}, templateErrors{};
+    // For an integrated point, value[0] is the sum before efficiency correction.
+    std::vector<PtCount> ptCounts;
 
     void WriteHistograms(TObjArray *spectra, int bin) const;
   };
@@ -82,6 +95,7 @@ public:
     std::vector<double> edges;
     double fixedLow, fixedHigh;
     std::vector<FitResult> fits;
+    std::vector<double> integrationEdges{}; // Nonempty only for dN/dy vs centrality.
   };
 
   static std::vector<FitSpectrum> FitBinning(bool matched = false, bool systematics = false);
@@ -133,11 +147,23 @@ public:
   FitResult ExtractLikeSignSignal(
       double ptLow, double ptHigh, double centLow, double centHigh, bool versusPt,
       const TString &plotDirectory, const FitOptions *options = nullptr);
+  FitResult FitPtSlices(const std::vector<double> &edges, double centLow, double centHigh,
+                        FitOptions options, double rapidityLow = constants::yield_rapidity_min,
+                        double rapidityHigh = constants::yield_rapidity_max);
   // Use the actual mass window returned by the fit and the same reconstructed MC selection.
   EfficiencyResult CalculateEfficiency(
       double ptLow, double ptHigh, double centLow, double centHigh, double massLow, double massHigh,
       const HistogramInputPath &generatedPath, double rapidityLow = constants::yield_rapidity_min,
       double rapidityHigh = constants::yield_rapidity_max);
+
+  struct CorrectedCounts {
+    double value = 0., error = 0.;
+    EfficiencyResult mc;
+    std::vector<EfficiencyResult> ptEfficiencies;
+  };
+  CorrectedCounts CalculateCorrectedCounts(const FitResult &fit, double ptLow, double ptHigh,
+                                          double centLow, double centHigh,
+                                          const HistogramInputPath &generatedPath);
 
   double mean_initial_value = 3.045; // J/psi mass [GeV/c^2]
   double sigma_initial_value = 0.05; // GeV/c^2
@@ -149,7 +175,7 @@ public:
   void ProjectTo1Dcentralitybin();
   void ProcessMixedEvent();
   void SaveResults();
-  void PlotinvMassTR(); // xyhu_add
+  void PlotinvMassTR();
 
   // categoryScales: one global value, or one value per category. The last
   // category axis varies fastest (2025: 5 TPC-multiplicity x 2 Vtx-Z bins).
@@ -175,7 +201,6 @@ public:
       TH1F *mh1Like,            // background shape (LS / mixed-event, already scaled)
       TFitResultPtr r, double signal_mass_window_min, double signal_mass_window_max,
       int used_scale_method,
-      // int ipt,
       double mixed_event_scale, // scale used to make UL−BKG (for scale-uncertainty propagation)
       double mixed_event_scale_err, // absolute uncertainty on that scale
       // outputs
@@ -223,6 +248,9 @@ protected:
 private:
   HistogramInputPath ReconstructedMCInputPath() const;
   bool PrepareCategoryCorrectedLikeSign();
+  void WriteFitSettings(TDirectory &dir, const FitOptions &settings);
+  void FitOneSpectrum(FitSpectrum &item, TDirectory &directory, const TString &plotPath,
+                      const FitOptions &settings, double rapidityLow, double rapidityHigh);
   void ClearPairInputCache();
   THnBase *TRhistogramRFactorCorrection();
   TH1F *BuildCategoryScaledBackground(THnBase *source, THnBase *normalization_target,
@@ -234,6 +262,8 @@ private:
   TH1F *BuildCategoryScaledTR(Double_t pt_min, Double_t pt_max, Double_t centrality_min,
                               Double_t centrality_max, const TString &histogram_name,
                               THnBase *histogram_TR = nullptr);
+  void PlotFitMetric(TH1D &histogram, const FitSpectrum &item, const TString &plotPath,
+                     int backgroundModel);
   FitResult PlotRFactorResult(
       double ptLow, double ptHigh, double centLow, double centHigh, bool versusPt,
       const TString &plotDirectory, const FitOptions *options = nullptr,
@@ -256,10 +286,7 @@ private:
   bool mHasPairInputPaths = false;
   bool mHasMCInputPath = false;
   std::array<std::unique_ptr<THnBase>, 6> mConvertedPairInputs;
-  std::unique_ptr<THnBase> mCorrectedLikeSign, mMixedLikeSign;
-  using ComparisonProjections = std::array<std::array<std::unique_ptr<TH1F>,
-      constants::N_inclusive_centrality>, constants::N_inclusive_pt>;
-  ComparisonProjections mRFactorUnlikeProjections, mRFactorLikeSignProjections, mRFactorSignalProjections;
+  std::unique_ptr<THnBase> mCorrectedLikeSign;
   bool mTRPMAlreadyNormalizedToLikeSign = false;
   bool mCategoryCorrectedLikeSignReady = false;
   TFile *file_smear_mc_template_pt = nullptr;
@@ -274,7 +301,7 @@ private:
   TH1F *mh1SEPM_AllpT = nullptr;
   TH1F *mh1SEPP_AllpT = nullptr;
   TH1F *mh1SEMM_AllpT = nullptr;
-  TH1F *mh1TRPM_AllpT = nullptr; // xyhu_add
+  TH1F *mh1TRPM_AllpT = nullptr;
   TH1F *mh1SEPPMM_AllpT = nullptr;
   TH1F *mh1SEPM_Minus_PPMM_AllpT = nullptr;
 
@@ -292,121 +319,59 @@ private:
   TH1F *mh1_ratio_SEPM_to_MEPM = nullptr;
   TH1F *mh1_ratio_SEPPMM_to_MEPPMM = nullptr;
 
-  TH1F *mh1SEPM_Compare[constants::N_inclusive_pt][constants::N_inclusive_centrality] = {};
-  TH1F *mh1SEPPMM_Compare[constants::N_inclusive_pt][constants::N_inclusive_centrality] = {};
-  TH1F *mh1SEPM_Minus_PPMM_Compare[constants::N_inclusive_pt][constants::N_inclusive_centrality] = {};
-
-  THnBase *mh6SEPPMM = nullptr;
-  THnBase *mh6MEPPMM = nullptr;
-  THnBase *mh6SEPM_Minus_PPMM = nullptr;
   THnBase *mh6TRPM = nullptr;
 
-#if PROJECTION_TYPE == 0
   // same event
-  TH1F *mh1SEPM[constants::NpTbin] = {};
-  TH1F *mh1SEPP[constants::NpTbin] = {};
-  TH1F *mh1SEMM[constants::NpTbin] = {};
-  TH1F *mh1SEPPMM[constants::NpTbin] = {};
-  TH1F *mh1SEPM_Minus_PPMM[constants::NpTbin] = {};
-  TH1F *mh1SEPM_Minus_TR[constants::NpTbin] = {};
-  TH1F *mh1TRPM[constants::NpTbin] = {}; // xyhu_add
+  TH1F *mh1SEPM[kProjectionBins] = {};
+  TH1F *mh1SEPP[kProjectionBins] = {};
+  TH1F *mh1SEMM[kProjectionBins] = {};
+  TH1F *mh1SEPPMM[kProjectionBins] = {};
+  TH1F *mh1SEPM_Minus_PPMM[kProjectionBins] = {};
+  TH1F *mh1SEPM_Minus_TR[kProjectionBins] = {};
+  TH1F *mh1TRPM[kProjectionBins] = {};
   // results
   TH1F *mh1significance = nullptr;
   TH1F *mh1signalToBkgRatio = nullptr;
   TH1F *mh1signalCounts = nullptr;
   TH1F *mh1Chi2OverNDF = nullptr;
 
-  TF1 *f_signal_shape[constants::NpTbin] = {};
+  TF1 *f_signal_shape[kProjectionBins] = {};
 
   // track rotation results
   TH1F *mh1significance_TR = nullptr;
   TH1F *mh1signalToBkgRatio_TR = nullptr;
   TH1F *mh1signalCounts_TR = nullptr;
   TH1F *mh1Chi2OverNDF_TR = nullptr;
-  TF1 *f_signal_shape_TR[constants::NpTbin] = {};
+  TF1 *f_signal_shape_TR[kProjectionBins] = {};
 
   // mixed event
-  TH1F *mh1SEPM_mixed[constants::NpTbin] = {};
-  TH1F *mh1SEPP_mixed[constants::NpTbin] = {};
-  TH1F *mh1SEMM_mixed[constants::NpTbin] = {};
-  TH1F *mh1SEPPMM_mixed[constants::NpTbin] = {};
-  TH1F *mh1SEPM_Minus_PPMM_mixed[constants::NpTbin] = {};
-  TH1F *mh1MEPM_mixed[constants::NpTbin] = {};
-  TH1F *mh1MEPP_mixed[constants::NpTbin] = {};
-  TH1F *mh1MEMM_mixed[constants::NpTbin] = {};
-  TH1F *mh1MEPPMM_mixed[constants::NpTbin] = {};
+  TH1F *mh1SEPM_mixed[kProjectionBins] = {};
+  TH1F *mh1SEPP_mixed[kProjectionBins] = {};
+  TH1F *mh1SEMM_mixed[kProjectionBins] = {};
+  TH1F *mh1SEPPMM_mixed[kProjectionBins] = {};
+  TH1F *mh1SEPM_Minus_PPMM_mixed[kProjectionBins] = {};
+  TH1F *mh1MEPM_mixed[kProjectionBins] = {};
+  TH1F *mh1MEPP_mixed[kProjectionBins] = {};
+  TH1F *mh1MEMM_mixed[kProjectionBins] = {};
+  TH1F *mh1MEPPMM_mixed[kProjectionBins] = {};
 
-  TH1F *mh1_bkg_shape_mixed[constants::NpTbin] = {};
-  TH1F *mh1_Signal_Minus_Bkg_mixed[constants::NpTbin] = {};
+  TH1F *mh1_bkg_shape_mixed[kProjectionBins] = {};
+  TH1F *mh1_Signal_Minus_Bkg_mixed[kProjectionBins] = {};
   // results
   TH1F *mh1significance_mixed = nullptr;
   TH1F *mh1signalToBkgRatio_mixed = nullptr;
   TH1F *mh1signalCounts_mixed = nullptr;
   TH1F *mh1Chi2OverNDF_mixed = nullptr;
 
-  TF1 *f_signal_shape_mixed[constants::NpTbin] = {};
+  TF1 *f_signal_shape_mixed[kProjectionBins] = {};
 
   TH1F *mh1signalmean_mixed = nullptr;
   TH1F *mh1signalsigma_mixed = nullptr;
 
   // improved mixed event
-  std::vector<TH1F *> mh1mixedfactor_mixing_category[constants::NpTbin];
-  TH1F *mh1scaled_MEPM[constants::NpTbin] = {};
-  TH1F *mh1scaled_MEPPMM[constants::NpTbin] = {};
-
-#elif PROJECTION_TYPE == 1
-  // same event
-  TH1F *mh1SEPM[constants::Ncentralitybin] = {};
-  TH1F *mh1SEPP[constants::Ncentralitybin] = {};
-  TH1F *mh1SEMM[constants::Ncentralitybin] = {};
-  TH1F *mh1SEPPMM[constants::Ncentralitybin] = {};
-  TH1F *mh1SEPM_Minus_PPMM[constants::Ncentralitybin] = {};
-  TH1F *mh1SEPM_Minus_TR[constants::Ncentralitybin] = {}; // xyhu_add
-  TH1F *mh1TRPM[constants::Ncentralitybin] = {};          // xyhu_add
-  // results
-  TH1F *mh1significance = nullptr;
-  TH1F *mh1signalToBkgRatio = nullptr;
-  TH1F *mh1signalCounts = nullptr;
-  TH1F *mh1Chi2OverNDF = nullptr;
-
-  TF1 *f_signal_shape[constants::Ncentralitybin] = {};
-
-  // track rotation results
-  TH1F *mh1significance_TR = nullptr;
-  TH1F *mh1signalToBkgRatio_TR = nullptr;
-  TH1F *mh1signalCounts_TR = nullptr;
-  TH1F *mh1Chi2OverNDF_TR = nullptr;
-  TF1 *f_signal_shape_TR[constants::Ncentralitybin] = {};
-
-  // mixed event
-  TH1F *mh1SEPM_mixed[constants::Ncentralitybin] = {};
-  TH1F *mh1SEPP_mixed[constants::Ncentralitybin] = {};
-  TH1F *mh1SEMM_mixed[constants::Ncentralitybin] = {};
-  TH1F *mh1SEPPMM_mixed[constants::Ncentralitybin] = {};
-  TH1F *mh1SEPM_Minus_PPMM_mixed[constants::Ncentralitybin] = {};
-  TH1F *mh1MEPM_mixed[constants::Ncentralitybin] = {};
-  TH1F *mh1MEPP_mixed[constants::Ncentralitybin] = {};
-  TH1F *mh1MEMM_mixed[constants::Ncentralitybin] = {};
-  TH1F *mh1MEPPMM_mixed[constants::Ncentralitybin] = {};
-
-  TH1F *mh1_bkg_shape_mixed[constants::Ncentralitybin] = {};
-  TH1F *mh1_Signal_Minus_Bkg_mixed[constants::Ncentralitybin] = {};
-  // results
-  TH1F *mh1significance_mixed = nullptr;
-  TH1F *mh1signalToBkgRatio_mixed = nullptr;
-  TH1F *mh1signalCounts_mixed = nullptr;
-  TH1F *mh1Chi2OverNDF_mixed = nullptr;
-
-  TF1 *f_signal_shape_mixed[constants::Ncentralitybin] = {};
-
-  TH1F *mh1signalmean_mixed = nullptr;
-  TH1F *mh1signalsigma_mixed = nullptr;
-
-  // improved mixed event
-  std::vector<TH1F *> mh1mixedfactor_mixing_category[constants::Ncentralitybin];
-  TH1F *mh1scaled_MEPM[constants::Ncentralitybin] = {};
-  TH1F *mh1scaled_MEPPMM[constants::Ncentralitybin] = {};
-#endif
+  std::vector<TH1F *> mh1mixedfactor_mixing_category[kProjectionBins];
+  TH1F *mh1scaled_MEPM[kProjectionBins] = {};
+  TH1F *mh1scaled_MEPPMM[kProjectionBins] = {};
 
   // projection to 1D pT
   TH1F *mh1SEPM_pT[constants::NpTbin] = {};
@@ -418,7 +383,7 @@ private:
   TH1F *mh1MEPP_pT[constants::NpTbin] = {};
   TH1F *mh1MEMM_pT[constants::NpTbin] = {};
   TH1F *mh1MEPPMM_pT[constants::NpTbin] = {};
-  TH1F *mh1TRPM_pT[constants::NpTbin] = {}; // xyhu_add
+  TH1F *mh1TRPM_pT[constants::NpTbin] = {};
 
   // projection to 1D centrality
   TH1F *mh1SEPM_centrality[constants::Ncentralitybin] = {};
@@ -430,7 +395,7 @@ private:
   TH1F *mh1MEPP_centrality[constants::Ncentralitybin] = {};
   TH1F *mh1MEMM_centrality[constants::Ncentralitybin] = {};
   TH1F *mh1MEPPMM_centrality[constants::Ncentralitybin] = {};
-  TH1F *mh1TRPM_centrality[constants::Ncentralitybin] = {}; // xyhu_add
+  TH1F *mh1TRPM_centrality[constants::Ncentralitybin] = {};
 
   TH1F *h1_counts_SE = nullptr;
   TH1F *h1_counts_TR = nullptr;

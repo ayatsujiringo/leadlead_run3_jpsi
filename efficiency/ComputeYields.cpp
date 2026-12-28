@@ -1,4 +1,6 @@
 // Yield calculation and ROOT/CSV output for runYield.C.
+#include "ComputeYields.h"
+#include "../common/RootIO.h"
 #include "../signal/SignalExtraction.h"
 #include "../common/HistogramUtils.h"
 #include "../common/constants.h"
@@ -19,9 +21,9 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
-#include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace yields
@@ -29,6 +31,9 @@ namespace yields
 namespace fs = std::filesystem;
 
 using namespace constants;
+using FitResult = SignalExtraction::FitResult;
+using FitSpectrum = SignalExtraction::FitSpectrum;
+using FitOptions = SignalExtraction::FitOptions;
 
 constexpr double NaN = std::numeric_limits<double>::quiet_NaN();
 bool Same(double a, double b)
@@ -52,30 +57,18 @@ void SaveNumber(const char *key, double value)
 {
   TParameter<double>(key, value).Write();
 }
-TDirectory &Directory(TDirectory &parent, const TString &path)
-{
-  auto *d = parent.mkdir(path, "", kTRUE);
-  Require(d, "Cannot create directory " + path);
-  return *d;
-}
+using rootio::Directory;
+
 struct Selection {
   double ptLow, ptHigh, centLow, centHigh;
 };
-struct Measurement {
-  double value, error = 0.;
-};
-
-struct YieldValue {
-  double value, stat, br;
-  double TotalError() const { return std::hypot(stat, br); }
-};
-
 struct Bin {
   Selection selection{};
   double massLow = NaN, massHigh = NaN;
   int status = -1, covarianceStatus = -1;
   bool validFit = false, validYield = false;
   SignalExtraction::EfficiencyResult mc;
+  std::vector<SignalExtraction::EfficiencyResult> ptEfficiencies;
   Measurement raw{NaN, NaN}, corrected{NaN, NaN}, events{0.};
   YieldValue yield{NaN, NaN, NaN};
 };
@@ -84,125 +77,168 @@ struct Series {
   bool versusPt = true;
   std::vector<double> edges;
   std::vector<Bin> bins;
+  std::vector<double> integrationEdges;
 };
 struct Spectra {
   std::vector<Series> series;
   TString inputHistogram, mcUUID;
 };
 
-// Efficiency-only runs can reuse the physical counting windows saved by a previous fit.
-// Normal yield runs always obtain both the counts and the windows from fresh fits.
-bool ReadFitWindows(const TString &filename,
-                    std::vector<SignalExtraction::FitSpectrum> &spectra)
+bool ReadFitPart(TDirectory &part, const FitOptions &settings,
+                 const FitResult &fit, double pl, double ph, double cl, double ch)
 {
-  if (gSystem->AccessPathName(filename))
-    return false;
-  TDirectory::TContext context;
-  TFile file(filename);
-  if (file.IsZombie() || file.TestBit(TFile::kRecovered))
-    return false;
-  const SignalExtraction::FitOptions settings;
-  const TString dataFile = Canonical(input_data_file);
-  const TString mcFile = Canonical(input_signal_mc_file);
-  for (auto &s : spectra) {
-    auto *d = file.GetDirectory("LS_RFactor/" + s.path);
-    if (!d)
+  auto matches = [&](const char *key, double expected) {
+    auto *number = part.Get<TParameter<double>>(key);
+    return number && Same(number->GetVal(), expected);
+  };
+  if (constants::use_raw_mc_template) {
+    auto *covariance = part.Get<TParameter<double>>("window_residual_covariance");
+    auto *variance = part.Get<TParameter<double>>("window_count_variance");
+    if (!covariance || !variance || !std::isfinite(covariance->GetVal()) ||
+        !std::isfinite(variance->GetVal()) || variance->GetVal() < 0.)
       return false;
-    auto *source = d->Get<TNamed>("DataFile");
-    auto *mc = d->Get<TNamed>("MCFile");
-    if (!source || Canonical(source->GetTitle()) != dataFile ||
-        (constants::use_raw_mc_template && (!mc || Canonical(mc->GetTitle()) != mcFile)))
+  }
+  auto *valid = part.Get<TParameter<int>>("valid_fit");
+  auto *order = part.Get<TParameter<int>>("PolynomialOrder");
+  return valid && valid->GetVal() == 1 && order && order->GetVal() == settings.polynomialOrder &&
+         matches("pt_low", pl) && matches("pt_high", ph) && matches("cent_low", cl) && matches("cent_high", ch) &&
+         matches("MassBinWidth", settings.massBinWidth) &&
+         matches("RequestedFitLow", settings.fitLow) && matches("RequestedFitHigh", settings.fitHigh) &&
+         matches("RequestedCountLow", settings.countLow) && matches("RequestedCountHigh", settings.countHigh) &&
+         matches("mass_window_low", fit.low) && matches("mass_window_high", fit.high);
+}
+
+// Effective efficiency needs each signed pT count. A single whole-range fit is insufficient.
+bool ReadPtCounts(TDirectory &bin, const FitOptions &settings, const std::vector<double> &edges,
+                  double centLow, double centHigh, FitResult &fit)
+{
+  double sum = 0., error = 0.;
+  for (size_t k = 1; k < edges.size(); ++k) {
+    auto *part = bin.GetDirectory(Form("pt_bins/bin_%02zu", k));
+    if (!part || !ReadFitPart(*part, settings, fit, edges[k - 1], edges[k], centLow, centHigh))
       return false;
-    auto *counts = d->Get<TH1>("signalCounts");
-    auto *valid = d->Get<TH1>("validFit");
-    auto *low = d->Get<TH1>("massWindowLow");
-    auto *high = d->Get<TH1>("massWindowHigh");
-    if (!counts || !valid || !low || !high || low->GetNbinsX() != int(s.edges.size() - 1) ||
-        counts->GetNbinsX() != low->GetNbinsX() || valid->GetNbinsX() != low->GetNbinsX() ||
-        low->GetNbinsX() != high->GetNbinsX())
+    auto *summary = part->Get<TH1>("fitSummary");
+    if (!summary) return false;
+    const double raw = summary->GetBinContent(1), stat = summary->GetBinError(1);
+    if (!std::isfinite(raw) || !std::isfinite(stat) || stat <= 0.) return false;
+
+    fit.ptCounts.push_back({edges[k - 1], edges[k], raw, stat});
+    sum += raw;
+    error = std::hypot(error, stat);
+  }
+  return Same(sum, fit.value[0]) && Same(error, fit.error[0]);
+}
+
+bool ReadFitSeries(TDirectory &directory, FitSpectrum &s)
+{
+  auto *counts = directory.Get<TH1>("signalCounts");
+  auto *valid = directory.Get<TH1>("validFit");
+  auto *low = directory.Get<TH1>("massWindowLow");
+  auto *high = directory.Get<TH1>("massWindowHigh");
+  for (const auto *h : {counts, valid, low, high}) {
+    if (!h || h->GetNbinsX() + 1 != int(s.edges.size())) return false;
+    for (size_t i = 0; i < s.edges.size(); ++i)
+      if (!Same(h->GetBinLowEdge(i + 1), s.edges[i])) return false;
+  }
+
+  const FitOptions settings;
+  s.fits.clear();
+  for (size_t i = 1; i < s.edges.size(); ++i) {
+    auto *bin = directory.GetDirectory(Form("fits/bin_%02zu", i));
+    if (!bin || valid->GetBinContent(i) != 1.) return false;
+
+    FitResult fit;
+    fit.low = low->GetBinContent(i);
+    fit.high = high->GetBinContent(i);
+    fit.value[0] = counts->GetBinContent(i);
+    fit.error[0] = counts->GetBinError(i);
+    if (!std::isfinite(fit.low) || !std::isfinite(fit.high) || fit.high <= fit.low ||
+        !std::isfinite(fit.value[0]) || !std::isfinite(fit.error[0]) || fit.error[0] <= 0.)
       return false;
-    s.fits.clear();
-    for (size_t i = 1; i < s.edges.size(); ++i) {
-      auto *bin = d->GetDirectory(Form("fits/bin_%02zu", i));
-      if (!bin || valid->GetBinContent(i) != 1. || !std::isfinite(counts->GetBinContent(i)) ||
-          !std::isfinite(counts->GetBinError(i)) || counts->GetBinError(i) <= 0. ||
-          !Same(low->GetBinLowEdge(i), s.edges[i - 1]) ||
-          !Same(low->GetBinLowEdge(i + 1), s.edges[i]))
-        return false;
-      if (constants::use_raw_mc_template) {
-        auto *covariance = bin->Get<TParameter<double>>("window_residual_covariance");
-        auto *variance = bin->Get<TParameter<double>>("window_count_variance");
-        if (!covariance || !variance || !std::isfinite(covariance->GetVal()) ||
-            !std::isfinite(variance->GetVal()) || variance->GetVal() < 0.)
-          return false;
-      }
-      auto matches = [&](const char *key, double expected) {
-        auto *number = bin->Get<TParameter<double>>(key);
-        return number && Same(number->GetVal(), expected);
-      };
-      if (!matches("MassBinWidth", settings.massBinWidth) ||
-          !matches("RequestedCountLow", settings.countLow) ||
-          !matches("RequestedCountHigh", settings.countHigh))
-        return false;
-      SignalExtraction::FitResult fit;
-      fit.low = low->GetBinContent(i);
-      fit.high = high->GetBinContent(i);
-      if (!std::isfinite(fit.low) || !std::isfinite(fit.high) || !(fit.high > fit.low))
-        return false;
-      s.fits.push_back(fit);
-    }
+
+    const double start = s.edges[i - 1], end = s.edges[i];
+    const bool matches = s.versusPt
+        ? ReadFitPart(*bin, settings, fit, start, end, s.fixedLow, s.fixedHigh)
+        : ReadPtCounts(*bin, settings, s.integrationEdges, start, end, fit);
+    if (!matches) return false;
+    fit.valid = true;
+    s.fits.push_back(std::move(fit));
   }
   return true;
 }
 
-YieldValue PerEventYield(Measurement corrected, Measurement events)
+// Only the efficiency step may reuse saved fits. On a cache miss run all fits again.
+bool ReadFitWindows(const TString &filename, std::vector<FitSpectrum> &spectra)
 {
-  const double norm = events.value * (yield_rapidity_max - yield_rapidity_min) * jpsi_dielectron_br;
+  if (gSystem->AccessPathName(filename)) return false;
+  TDirectory::TContext context;
+  TFile file(filename);
+  if (file.IsZombie() || file.TestBit(TFile::kRecovered)) return false;
+
+  const TString dataFile = Canonical(input_data_file);
+  const TString mcFile = Canonical(input_signal_mc_file);
+  for (auto &s : spectra) {
+    auto *directory = file.GetDirectory("LS_RFactor/" + s.path);
+    if (!directory) return false;
+    auto *source = directory->Get<TNamed>("DataFile");
+    auto *mc = directory->Get<TNamed>("MCFile");
+    if (!source || Canonical(source->GetTitle()) != dataFile ||
+        (use_raw_mc_template && (!mc || Canonical(mc->GetTitle()) != mcFile)))
+      return false;
+    if (!ReadFitSeries(*directory, s)) return false;
+  }
+  return true;
+}
+
+YieldValue PerEventYield(Measurement corrected, Measurement events, double ptWidth)
+{
+  const double norm = events.value * (yield_rapidity_max - yield_rapidity_min) * jpsi_dielectron_br * ptWidth;
   const double value = corrected.value / norm;
   return {value, std::hypot(corrected.error / norm, value * events.error / events.value),
           std::abs(value) * jpsi_dielectron_br_error / jpsi_dielectron_br};
 }
 
-void Normalize(Bin &b)
+Measurement CountEvents(TH1 &events, double centLow, double centHigh)
 {
-  const auto [raw, rawError] = b.raw;
-  const double eff = b.mc.efficiency;
-  b.validYield = b.validFit && std::isfinite(raw) && std::isfinite(rawError) && rawError >= 0. &&
-                 eff > 0. && eff <= 1. && b.events.value > 0.;
-  if (!b.validYield) return;
-
-  b.corrected = {raw / eff, std::hypot(rawError / eff, raw * b.mc.efficiencyError / (eff * eff))};
-  b.yield = PerEventYield(b.corrected, b.events);
+  const auto [first, last] = histogram::AlignedBins(*events.GetXaxis(), centLow, centHigh);
+  double error = 0.;
+  const double count = events.IntegralAndError(first, last, error);
+  return {count, error};
 }
 
 Spectra CalculateEfficiency(SignalExtraction &Jpsi,
-                            const std::vector<SignalExtraction::FitSpectrum> &spectra,
+                            const std::vector<FitSpectrum> &spectra,
                             const SignalExtraction::HistogramInputPath &generated,
                             const TString &rawFile)
 {
   Spectra result;
   result.mcUUID = Jpsi.RawMCFileUUID();
   for (const auto &s : spectra) {
-    Series series{s.path, rawFile, "LS_RFactor/" + s.path + "/signalCounts", s.versusPt, s.edges, {}};
-    for (size_t ibin = 0; ibin < s.fits.size(); ++ibin) {
-      const auto &fit = s.fits[ibin];
-      auto &bin = series.bins.emplace_back();
-      if (s.versusPt)
-        bin.selection = {s.edges[ibin], s.edges[ibin + 1], s.fixedLow, s.fixedHigh};
-      else
-        bin.selection = {s.fixedLow, s.fixedHigh, s.edges[ibin], s.edges[ibin + 1]};
+    Series series{s.path, rawFile, "LS_RFactor/" + s.path + "/signalCounts", s.versusPt, s.edges, {},
+                  s.integrationEdges};
+    Require(s.fits.size() + 1 == s.edges.size(), "Missing fitted bins in " + s.path);
+    series.bins.reserve(s.fits.size());
+    const size_t slices = s.integrationEdges.empty() ? 0 : s.integrationEdges.size() - 1;
+    for (size_t i = 0; i < s.fits.size(); ++i) {
+      const auto &fit = s.fits[i];
+      Require(fit.valid && fit.ptCounts.size() == slices,
+              TString::Format("Invalid or missing fits in %s bin %zu", s.path.Data(), i + 1));
 
-      const auto &r = bin.selection;
+      auto &bin = series.bins.emplace_back();
+      bin.selection = s.versusPt ? Selection{s.edges[i], s.edges[i + 1], s.fixedLow, s.fixedHigh}
+                                 : Selection{s.fixedLow, s.fixedHigh, s.edges[i], s.edges[i + 1]};
       bin.massLow = fit.low;
       bin.massHigh = fit.high;
       bin.raw = {fit.value[0], fit.error[0]};
       bin.validFit = fit.valid;
       bin.status = fit.status;
       bin.covarianceStatus = fit.covarianceStatus;
-      bin.mc = Jpsi.CalculateEfficiency(r.ptLow, r.ptHigh, r.centLow, r.centHigh,
-                                        fit.low, fit.high, generated);
-      Require(bin.mc.efficiency > 0. && bin.mc.efficiency <= 1. && std::isfinite(bin.mc.efficiencyError),
-              TString::Format("Invalid efficiency in %s bin %zu", s.path.Data(), ibin + 1));
+
+      const auto &r = bin.selection;
+      auto corrected = Jpsi.CalculateCorrectedCounts(fit, r.ptLow, r.ptHigh, r.centLow, r.centHigh, generated);
+      bin.corrected = {corrected.value, corrected.error};
+      bin.mc = corrected.mc;
+      bin.ptEfficiencies = std::move(corrected.ptEfficiencies);
     }
     result.series.push_back(std::move(series));
   }
@@ -217,11 +253,14 @@ void CalculateYields(Spectra &result, TH1 &events)
   for (auto &series : result.series) {
     for (auto &bin : series.bins) {
       const auto &r = bin.selection;
-      const auto [first, last] = histogram::AlignedBins(*events.GetXaxis(), r.centLow, r.centHigh);
-      bin.events.value = events.IntegralAndError(first, last, bin.events.error);
-      Normalize(bin);
-      Require(bin.validYield && std::isfinite(bin.yield.value) && std::isfinite(bin.yield.stat),
-              TString::Format("Invalid yield in %s at pT %g, cent %g", series.name.Data(), r.ptLow, r.centLow));
+      bin.events = CountEvents(events, r.centLow, r.centHigh);
+      const auto error = TString::Format("Invalid yield in %s at pT %g, cent %g",
+                                         series.name.Data(), r.ptLow, r.centLow);
+      Require(bin.events.value > 0. && std::isfinite(bin.raw.value) &&
+              std::isfinite(bin.raw.error) && bin.raw.error >= 0., error);
+      bin.yield = PerEventYield(bin.corrected, bin.events);
+      Require(std::isfinite(bin.yield.value) && std::isfinite(bin.yield.stat), error);
+      bin.validYield = true;
     }
   }
 }
@@ -231,30 +270,8 @@ struct Metric {
   Measurement (*read)(const Bin &);
   const char *plotTitle = nullptr;
 };
-void WriteMetric(const Series &s, const Metric &metric, const TString &out = "")
+void SetPlotRange(TH1D &h, TCanvas &canvas, bool allowLog)
 {
-  TH1D h(metric.name, "", s.edges.size() - 1, s.edges.data());
-  h.SetDirectory(nullptr);
-  h.GetXaxis()->SetTitle(s.versusPt ? "p_{T} (GeV/c)" : "Centrality (%)");
-  h.GetYaxis()->SetTitle(metric.name);
-  for (size_t i = 0; i < s.bins.size(); ++i) {
-    const auto [value, error] = metric.read(s.bins[i]);
-    h.SetBinContent(i + 1, value);
-    h.SetBinError(i + 1, error);
-  }
-  h.Write();
-  if (!metric.plotTitle || out.IsNull())
-    return;
-
-  h.GetYaxis()->SetTitle(metric.plotTitle);
-  const TString name = metric.name;
-  const TString folder = out + "/" + s.name;
-  gSystem->mkdir(folder, kTRUE);
-  TCanvas canvas("yield_" + name, name, 900, 650);
-  canvas.SetLeftMargin(.17);
-  canvas.SetRightMargin(.04);
-  canvas.SetBottomMargin(.13);
-  canvas.SetTopMargin(.14);
   bool positive = true;
   double minimum = std::numeric_limits<double>::infinity(), maximum = 0.;
   double linearMinimum = 0.;
@@ -268,10 +285,24 @@ void WriteMetric(const Series &s, const Metric &metric, const TString &out = "")
     linearMinimum = std::min(linearMinimum, value - error);
     maximum = std::max(maximum, value + error);
   }
-  const bool logarithmic = s.versusPt && positive && (name == "dNdy" || name == "d2NdydpT");
+  const bool logarithmic = allowLog && positive;
   canvas.SetLogy(logarithmic);
   h.SetMinimum(logarithmic ? .5 * minimum : 1.15 * linearMinimum);
   h.SetMaximum(maximum > 0. ? maximum * (logarithmic ? 2. : 1.25) : 1.);
+}
+
+void PlotMetric(TH1D &h, const Series &s, const Metric &metric, const TString &out)
+{
+  h.GetYaxis()->SetTitle(metric.plotTitle);
+  const TString name = metric.name;
+  const TString folder = out + "/" + s.name;
+  gSystem->mkdir(folder, kTRUE);
+  TCanvas canvas("yield_" + name, name, 900, 650);
+  canvas.SetLeftMargin(.17);
+  canvas.SetRightMargin(.04);
+  canvas.SetBottomMargin(.13);
+  canvas.SetTopMargin(.14);
+  SetPlotRange(h, canvas, s.versusPt && (name == "dNdy" || name == "d2NdydpT"));
   h.SetStats(false);
   h.SetMarkerStyle(20);
   h.SetMarkerSize(1.);
@@ -298,6 +329,21 @@ void WriteMetric(const Series &s, const Metric &metric, const TString &out = "")
   canvas.SaveAs(folder + "/" + name + ".pdf");
 }
 
+void WriteMetric(const Series &s, const Metric &metric, const TString &out = "")
+{
+  TH1D h(metric.name, "", s.edges.size() - 1, s.edges.data());
+  h.SetDirectory(nullptr);
+  h.GetXaxis()->SetTitle(s.versusPt ? "p_{T} (GeV/c)" : "Centrality (%)");
+  h.GetYaxis()->SetTitle(metric.name);
+  for (size_t i = 0; i < s.bins.size(); ++i) {
+    const auto [value, error] = metric.read(s.bins[i]);
+    h.SetBinContent(i + 1, value);
+    h.SetBinError(i + 1, error);
+  }
+  h.Write();
+  if (metric.plotTitle && !out.IsNull()) PlotMetric(h, s, metric, out);
+}
+
 const Metric selectionMetrics[] = {
     {"massWindowLow",  [](const Bin &b) { return Measurement{b.massLow}; }},
     {"massWindowHigh", [](const Bin &b) { return Measurement{b.massHigh}; }},
@@ -314,6 +360,7 @@ const Metric mcMetrics[] = {
 
 void EfficiencyMetadata(const TString &uuid)
 {
+  SaveText("CentralityPtCorrection", CentralityPtCorrection());
   SaveText("MCFile", Canonical(input_signal_mc_file));
   SaveText("MCFileUUID", uuid);
   SaveText("GeneratedSource", pair_output + "/" + generated_list + "/" + generated_histogram);
@@ -323,10 +370,43 @@ void EfficiencyMetadata(const TString &uuid)
   SaveNumber("RapidityHigh", yield_rapidity_max);
   SaveText(
       "EfficiencyDefinition",
-      "reconstructed in the fitted counting mass window / generated in selected pT, centrality and rapidity; weighted-binomial errors");
+      "pT: e_i = reconstructed in mass window / generated. Centrality: effective efficiency = sum(raw_i) / sum(raw_i/e_i), correlated with raw. MC counts are sums over pT.");
   SaveText(
       "SelectionCaveat",
       "A fourth reconstructed axis selects pair rapidity when present. For 3D reconstructed input, rapidity coverage follows the production selection. Bin-by-bin correction without unfolding.");
+}
+
+void WriteMC(const Series &s, const TString &plots = "")
+{
+  for (const auto &metric : mcMetrics)
+    WriteMetric(s, metric, plots);
+  if (s.integrationEdges.empty()) return;
+
+  // Preserve the actual MC inputs used to form each centrality point.
+  TH2D efficiency("ptEfficiency", ";p_{T} (GeV/c);Centrality (%);A #times #epsilon",
+                  s.integrationEdges.size() - 1, s.integrationEdges.data(), s.edges.size() - 1, s.edges.data());
+  efficiency.SetDirectory(nullptr);
+  TH2D generated(efficiency), reconstructed(efficiency);
+  generated.SetName("ptGenerated");
+  generated.GetZaxis()->SetTitle("Generated");
+  reconstructed.SetName("ptReconstructed");
+  reconstructed.GetZaxis()->SetTitle("Reconstructed");
+  for (size_t i = 0; i < s.bins.size(); ++i) {
+    const auto &slices = s.bins[i].ptEfficiencies;
+    Require(slices.size() + 1 == s.integrationEdges.size(), "Incomplete pT correction in " + s.name);
+    for (size_t k = 0; k < slices.size(); ++k) {
+      const auto &mc = slices[k];
+      efficiency.SetBinContent(k + 1, i + 1, mc.efficiency);
+      efficiency.SetBinError(k + 1, i + 1, mc.efficiencyError);
+      generated.SetBinContent(k + 1, i + 1, mc.generated);
+      generated.SetBinError(k + 1, i + 1, mc.generatedError);
+      reconstructed.SetBinContent(k + 1, i + 1, mc.reconstructed);
+      reconstructed.SetBinError(k + 1, i + 1, mc.reconstructedError);
+    }
+  }
+  efficiency.Write();
+  generated.Write();
+  reconstructed.Write();
 }
 
 void WriteEfficiency(const TString &directory, const Spectra &spectra)
@@ -338,8 +418,7 @@ void WriteEfficiency(const TString &directory, const Spectra &spectra)
     Directory(output, s.name).cd();
     for (const auto &metric : selectionMetrics)
       WriteMetric(s, metric);
-    for (const auto &metric : mcMetrics)
-      WriteMetric(s, metric);
+    WriteMC(s);
   }
   output.Close();
   Require(!output.TestBit(TFile::kWriteError), "Error writing efficiency.root");
@@ -357,15 +436,11 @@ void WriteCovariances(const Series &s, TH1 &events)
   for (int i = 0; i < n; ++i) {
     for (int j = 0; j < n; ++j) {
       const auto &a = s.bins[i], &b = s.bins[j];
-      if (!a.validYield || !b.validYield)
-        continue;
       br.SetBinContent(i + 1, j + 1, a.yield.value * b.yield.value * relativeBRVariance);
       const double low = std::max(a.selection.centLow, b.selection.centLow),
                    high = std::min(a.selection.centHigh, b.selection.centHigh);
       if (high > low) {
-        const auto bins = histogram::AlignedBins(*events.GetXaxis(), low, high);
-        double error = 0.;
-        events.IntegralAndError(bins.first, bins.second, error);
+        const double error = CountEvents(events, low, high).error;
         eventCov.SetBinContent(i + 1, j + 1,
                                a.yield.value * b.yield.value * error * error / (a.events.value * b.events.value));
       }
@@ -427,8 +502,7 @@ void WriteSeries(const TString &directory, const Series &s, TFile &output, TH1 &
       {"covarianceStatus", [](const Bin &b) { return Measurement{double(b.covarianceStatus)}; }}};
   for (const auto &metric : yieldMetrics)
     WriteMetric(s, metric, directory);
-  for (const auto &metric : mcMetrics)
-    WriteMetric(s, metric, directory);
+  WriteMC(s, directory);
   for (const auto &metric : selectionMetrics)
     WriteMetric(s, metric);
 
@@ -448,7 +522,7 @@ void WriteSeries(const TString &directory, const Series &s, TFile &output, TH1 &
 void WriteYieldMetadata(const TString &rawFile, const TString &efficiencyFile,
                         const TString &inputHistogram, const TString &mcUUID)
 {
-  const SignalExtraction::FitOptions settings;
+  const FitOptions settings;
   SaveText("RawCountsFile", rawFile);
   SaveText("DataFile", Canonical(input_data_file));
   SaveText("PairDataFile", Canonical(input_data_file));
@@ -471,7 +545,7 @@ void WriteYieldMetadata(const TString &rawFile, const TString &efficiencyFile,
                                      ? SignalExtraction::RawCountErrorModelFor(settings.polynomialOrder)
                                      : "CrystalBall_window_counting");
   SaveText("Normalization",
-           "corrected=raw/(Aepsilon); dNdy=corrected/(Nev*DeltaY*BR); d2NdydpT=dNdy/DeltaPt");
+           "corrected=sum_i(raw_i/efficiency_i) over pT, adding independent raw and MC variances; dNdy=corrected/(Nev*DeltaY*BR); d2NdydpT=dNdy/DeltaPt");
   SaveText(
       "ErrorModel",
       "Statistical raw counts, weighted-binomial efficiency and event errors; BR separate and fully correlated. No complete systematics, unfolding, template-shape MC statistics or raw/event cross covariance.");
@@ -508,10 +582,10 @@ struct YieldOutput {
   explicit YieldOutput(const TString &folder)
   {
     target = fs::absolute(folder.Data()).lexically_normal();
+    const TString data = Canonical(input_data_file), mc = Canonical(input_signal_mc_file);
     for (const auto *name : {"signal/result.root", "efficiency.root", "yields.root"}) {
       const auto out = Canonical((target / name).c_str());
-      Require(out != Canonical(input_data_file) && out != Canonical(input_signal_mc_file),
-              "Output would overwrite input " + out);
+      Require(out != data && out != mc, "Output would overwrite input " + out);
     }
     staging = target / (std::string(".yield-") + TUUID().AsString());
     Require(fs::create_directories(staging), "Cannot create " + TString(staging.c_str()));
@@ -526,7 +600,7 @@ struct YieldOutput {
     fs::remove_all(staging, ec);
   }
 
-  void Publish(std::vector<SignalExtraction::FitSpectrum> &spectra, bool reuseFits) const
+  void Publish(std::vector<FitSpectrum> &spectra, bool reuseFits) const
   {
     if (!reuseFits)
       Require(ReadFitWindows(signalFile, spectra), "Missing or invalid fitted counts in result.root");
@@ -542,4 +616,59 @@ struct YieldOutput {
     }
   }
 };
+
+TString ReadPairHistograms(SignalExtraction &Jpsi)
+{
+  using namespace constants;
+  Jpsi.setInputData(input_data_file);
+  Jpsi.SetPairInputPaths(SignalExtraction::PairInputPaths::ForCut(pair_cut));
+  return Jpsi.LikeSignHistogramName(); // Load all six channels and prepare the R-corrected background.
+}
+
+SignalExtraction::HistogramInputPath ReadMCHistograms(SignalExtraction &Jpsi)
+{
+  using namespace constants;
+  Jpsi.SetInputMC(input_signal_mc_file);
+  Jpsi.SetMCInputPath(pair_output, signal_mc_list, signal_mc_histogram);
+  return {pair_output, generated_list, generated_histogram};
+}
+
+// The signal file must be closed before YieldOutput validates and publishes it.
+void RunSteps(const TString &step, const YieldOutput &output,
+              std::vector<SignalExtraction::FitSpectrum> &spectra, bool reuseFits)
+{
+  SignalExtraction Jpsi(reuseFits ? TString("") : output.signalFile);
+  const auto generated = ReadMCHistograms(Jpsi);
+  TString pairHistogram;
+  if (!reuseFits) {
+    pairHistogram = ReadPairHistograms(Jpsi);
+    Jpsi.FitLikeSignSpectra(spectra, output.directory + "/signal");
+  }
+  if (step == "signal") return;
+
+  // Correct each pT interval in its fitted counting window before summing.
+  auto results = CalculateEfficiency(Jpsi, spectra, generated, output.rawFile);
+  WriteEfficiency(output.directory, results);
+  if (step == "efficiency") return;
+
+  results.inputHistogram = pairHistogram;
+  auto events = Jpsi.ReadEventHistogram();
+  CalculateYields(results, *events);
+  WriteYields(output.directory, results, *events, output.target);
+}
+
+void Run(bool matched, const TString &step, const TString &outputDirectory)
+{
+  if (step != "yield" && step != "signal" && step != "efficiency")
+    throw std::invalid_argument("Choose yield, signal or efficiency");
+
+  const TString mode = matched ? "matched" : "current";
+  YieldOutput output(outputDirectory + "/yields/" + mode);
+  auto spectra = SignalExtraction::FitBinning(matched);
+  const bool reuseFits = step == "efficiency" && ReadFitWindows(output.rawFile, spectra);
+
+  RunSteps(step, output, spectra, reuseFits);
+  output.Publish(spectra, reuseFits);
+  std::cout << "Saved " << step << " results in " << output.target << std::endl;
+}
 } // namespace yields

@@ -16,23 +16,29 @@
 namespace histogram
 {
 
+// Copy a ROOT mass projection including flow bins and stored errors.
+inline TH1F *CopyBins(const TH1D &source, const TString &name)
+{
+  const auto &axis = *source.GetXaxis();
+  const auto *edges = axis.GetXbins();
+  auto *result = edges->GetSize()
+                     ? new TH1F(name, source.GetTitle(), axis.GetNbins(), edges->GetArray())
+                     : new TH1F(name, source.GetTitle(), axis.GetNbins(), axis.GetXmin(), axis.GetXmax());
+  result->SetDirectory(nullptr);
+  result->Sumw2();
+  for (int bin = 0; bin <= axis.GetNbins() + 1; ++bin) {
+    result->SetBinContent(bin, source.GetBinContent(bin));
+    result->SetBinError(bin, source.GetBinError(bin));
+  }
+  return result;
+}
+
 // ROOT projections return TH1D, even when the source stores floats.
 inline TH1F *TakeProjection(TH1D *projection)
 {
   std::unique_ptr<TH1D> source(projection);
   source->SetDirectory(nullptr);
-  const auto *bins = source->GetXaxis()->GetXbins();
-  TH1F *result =
-      bins->GetSize()
-          ? new TH1F(source->GetName(), source->GetTitle(), source->GetNbinsX(), bins->GetArray())
-          : new TH1F(source->GetName(), source->GetTitle(), source->GetNbinsX(),
-                     source->GetXaxis()->GetXmin(), source->GetXaxis()->GetXmax());
-  result->SetDirectory(nullptr);
-  result->Sumw2();
-  for (int bin = 0; bin <= source->GetNbinsX() + 1; ++bin) {
-    result->SetBinContent(bin, source->GetBinContent(bin));
-    result->SetBinError(bin, source->GetBinError(bin));
-  }
+  auto *result = CopyBins(*source, source->GetName());
   result->GetXaxis()->SetTitle(source->GetXaxis()->GetTitle());
   result->GetYaxis()->SetTitle(source->GetYaxis()->GetTitle());
   double stats[TH1::kNstat] = {};

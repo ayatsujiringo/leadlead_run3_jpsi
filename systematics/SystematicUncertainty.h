@@ -20,12 +20,16 @@ public:
   virtual YieldSpectra CalculateYield(std::size_t variation = 0) = 0;
 
 protected:
-  static FitOptions NominalFitOptions();
+  // The scan includes the nominal selection at index zero.
+  void RunScan(const TString &sourceName, std::size_t selectionCount);
   YieldSpectra CalculateFitYield(FitOptions options, const TString &sourceName, std::size_t variation,
                                 const TString &cutTag = "");
-  void WriteYieldRMS(const TString &sourceName, const std::vector<YieldSpectra> &yields);
 
 private:
+  std::unique_ptr<TH1D> CalculateSpectrum(TDirectory &series, const FitSpectrum &spectrum,
+                                          const FitOptions &options);
+  void WriteYieldRMS(const TString &sourceName, const std::vector<YieldSpectra> &yields);
+
   const HistogramInputPath generatedPairs;
   const std::vector<FitSpectrum> spectra;
   std::unique_ptr<TH1> eventCentrality;

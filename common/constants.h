@@ -60,6 +60,18 @@ inline constexpr std::initializer_list<Double_t> pt_edges[] = {
 static_assert(std::size(centrality_ranges) == std::size(pt_edges));
 inline constexpr Double_t matched_pt_min = 0.15; // Replace the zero lower edge in matched.
 
+// Internal pT boundaries for dN/dy vs centrality. Each mode supplies its own
+// outer limits. The same subdivision is used in every nominal and varied fit.
+inline constexpr double centrality_pt_splits[] = {1., 2., 3., 4., 5., 7.};
+
+// The outer limits are checked separately against each reported bin.
+inline TString CentralityPtCorrection()
+{
+  TString method = "sum(raw_i/efficiency_i) with internal pT edges";
+  for (double split : centrality_pt_splits) method += TString::Format(" %.17g", split);
+  return method;
+}
+
 inline constexpr double collision_energy_TeV = 5.36;
 inline constexpr double yield_rapidity_min = -0.8;
 inline constexpr double yield_rapidity_max = 0.8;

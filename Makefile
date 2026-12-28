@@ -8,8 +8,9 @@ export CCACHE_DIR ?= $(CURDIR)/$(BUILD)/ccache
 export CCACHE_TEMPDIR ?= $(CURDIR)/$(BUILD)
 export XDG_CACHE_HOME ?= $(CURDIR)/$(BUILD)/cache
 
-OBJECTS := $(BUILD)/SignalExtraction.o $(BUILD)/HistogramManager.o \
-           $(BUILD)/CalculateEfficiency.o $(BUILD)/SystematicUncertainty.o
+SOURCES := SignalExtraction SignalFit LegacySignalExtraction HistogramManager \
+           CalculateEfficiency ComputeYields SystematicUncertainty CombineSystematics SystematicsQA
+OBJECTS := $(addprefix $(BUILD)/,$(addsuffix .o,$(SOURCES)))
 LIB := $(BUILD)/SignalExtraction.so
 
 .PHONY: all clean run current matched signal efficiency yields systematics
@@ -65,7 +66,7 @@ current: yields-current scans-current
 matched: yields-matched scans-matched
 	$(MAKE) combine-matched
 
-# Independent systematic studies use the existing nominal yields.
+# Independent systematic studies use the existing nominal yields.root.
 systematics-current: scans-current
 	$(MAKE) combine-current
 systematics-matched: scans-matched

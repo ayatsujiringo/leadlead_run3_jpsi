@@ -92,31 +92,20 @@ protected:
   TH2F *mh2SEMM = nullptr;
   TH2F *mh2TRPM = nullptr;
 
-#if PROJECTION_TYPE == 0
-  THnF *mhnSEPM[constants::NpTbin] = {};
-  THnF *mhnSEPP[constants::NpTbin] = {};
-  THnF *mhnSEMM[constants::NpTbin] = {};
-  THnF *mhnTRPM[constants::NpTbin] = {};
-#elif PROJECTION_TYPE == 1
-  THnF *mhnSEPM[constants::Ncentralitybin] = {};
-  THnF *mhnSEPP[constants::Ncentralitybin] = {};
-  THnF *mhnSEMM[constants::Ncentralitybin] = {};
-  THnF *mhnTRPM[constants::Ncentralitybin] = {};
-#endif
+  static constexpr int kProjectionBins =
+      constants::projection_type == 0 ? constants::NpTbin : constants::Ncentralitybin;
+  THnF *mhnSEPM[kProjectionBins] = {};
+  THnF *mhnSEPP[kProjectionBins] = {};
+  THnF *mhnSEMM[kProjectionBins] = {};
+  THnF *mhnTRPM[kProjectionBins] = {};
   // mixed event
   TH2F *mh2MEPM = nullptr;
   TH2F *mh2MEPP = nullptr;
   TH2F *mh2MEMM = nullptr;
 
-#if PROJECTION_TYPE == 0
-  THnF *mhnMEPM[constants::NpTbin] = {};
-  THnF *mhnMEPP[constants::NpTbin] = {};
-  THnF *mhnMEMM[constants::NpTbin] = {};
-#elif PROJECTION_TYPE == 1
-  THnF *mhnMEPM[constants::Ncentralitybin] = {};
-  THnF *mhnMEPP[constants::Ncentralitybin] = {};
-  THnF *mhnMEMM[constants::Ncentralitybin] = {};
-#endif
+  THnF *mhnMEPM[kProjectionBins] = {};
+  THnF *mhnMEPP[kProjectionBins] = {};
+  THnF *mhnMEMM[kProjectionBins] = {};
   THnBase *mh6SEPM = nullptr;
   THnBase *mh6SEPP = nullptr;
   THnBase *mh6SEMM = nullptr;
