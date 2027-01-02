@@ -87,17 +87,17 @@ To change binning, update the corresponding rows and internal subdivisions in [c
 
 ## 4. From the mass spectrum to the yield
 
-Follow [runYield.C](runYield.C) → [yields::Run → RunSteps](efficiency/ComputeYields.cpp). `Run` selects the binning and output directory, `RunSteps` stops at the requested `step`, and `YieldOutput::Publish` updates the target files after closing and checking the results.
+Follow the six steps in [runYield.C](runYield.C#L12). The macro configures the inputs, calls `FitLikeSignSpectra`, then computes efficiencies and yields. `signal` runs through step 4. `efficiency` stops at step 5 and skips steps 3 and 4 when saved fits pass validation. `yield` runs all six steps. Each path closes the signal file before calling [YieldOutput::Publish](efficiency/ComputeYields.cpp) to update the results.
 
 ### 4.1 Estimate the combinatorial background in each mixing category
 
-1. `ReadPairHistograms` calls `setInputData` and `PairInputPaths::ForCut` to locate the six inputs. `ReadMCHistograms` sets the reconstructed and generated MC paths.
+1. The [input setup](runYield.C#L29) calls `SetInputMC` and `SetMCInputPath` for the reconstructed MC, then `setInputData` and `SetPairInputPaths` for the six data channels. `LikeSignHistogramName()` triggers loading and background correction. Step 5 passes the generated denominator path to `yields::CalculateEfficiency`.
 2. [PrepareCategoryCorrectedLikeSign → SELShistogramRFactorCorrection](signal/SignalExtraction.cpp) checks that all axes agree. Each input cell uses `R = MEPM / (MEPP + MEMM)` and `L = R × (SEPP + SEMM)`. A zero mixed-event denominator leaves R at 1. The log reports the number of such cells. The code propagates statistical errors from R and the like-sign counts.
 3. `FitLikeSignSpectra → FitOneSpectrum` iterates over analysis spectra. `PlotRFactorResult` uses [ProjectMass](common/HistogramUtils.h) to project the same-event unlike-sign spectrum U and the corrected background L in the chosen pT and centrality intervals. The sum includes flow bins on the last three category axes. Applying R before projection preserves the individual category weights.
 
 ### 4.2 Fit the residual background and count the raw signal S
 
-[ProjectRawMCTemplate → FitRawMCTemplate](signal/SignalFit.cpp) selects the reconstructed MC mass template for the same interval. `RawMCFit::Initialize` sets starting values, `Fit` fits D = U − L, `Count` evaluates window counts and covariance, and `Write` and `Draw` store the results.
+[PlotRFactorResult](signal/SignalExtraction.cpp#L395) projects the reconstructed MC template for the same interval and calls [FitRawMCTemplate](signal/SignalFit.cpp#L868) to construct D = U − L and the total model. [Initialize](signal/SignalFit.cpp#L520) estimates starting values from the sidebands. The **main mass fit** runs in [RawMCFit::Fit](signal/SignalFit.cpp#L596) at `subtracted.Fit(&total, "SQNR")`. [Count](signal/SignalFit.cpp#L611) evaluates window counts and covariance. `Write` and `Draw` store the results.
 
 - The default model fixes the original MC shape with zero added shift and smearing. The amplitude and residual-background parameters float. The default residual P is a quadratic polynomial around 3.1 GeV/c².
 - The fit range is 2.02–3.78, the counting window W is 2.66–3.22 and the mass bin width is 0.04, all in GeV/c². Small offsets in the configuration select the intended edge bins. The efficiency uses the actual counting window.
@@ -105,6 +105,8 @@ Follow [runYield.C](runYield.C) → [yields::Run → RunSteps](efficiency/Comput
 - `Var(S) = Var(Σ_W D) + Var(P_W) − 2 Cov(Σ_W D, P_W)`, where P_W is the residual count in W. `RawMCWindowStatistics` uses the linear response for polynomials and `RawMCNonlinearWindowStatistics` approximates the local response for nonlinear models. The window and the fitted residual share the same data.
 
 ### 4.3 Correct each pT bin separately
+
+[Step 5 in the macro](runYield.C#L48) uses `if (step != "signal")` to run the efficiency correction for both `efficiency` and `yield`. The object `generated` holds the MC container, list and histogram names. [yields::CalculateEfficiency](efficiency/ComputeYields.cpp#L179) iterates over the fits in `spectra` and calls [CalculateCorrectedCounts](efficiency/CalculateEfficiency.cpp#L96) for each bin. The argument `output.rawFile` records the source of the raw counts. `WriteEfficiency` saves `efficiency.root`. Step 6 uses the same in-memory `results` to compute the yields.
 
 [CalculateEfficiency](efficiency/CalculateEfficiency.cpp) integrates truth-matched reconstructed pairs in W. `CountGenerated` or the TH3 integral supplies the generated pair count. The efficiency e includes acceptance, reconstruction, selection and losses outside W. Its MC uncertainty uses a weighted binomial model.
 

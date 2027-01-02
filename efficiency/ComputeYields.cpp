@@ -1,7 +1,6 @@
 // Yield calculation and ROOT/CSV output for runYield.C.
 #include "ComputeYields.h"
 #include "../common/RootIO.h"
-#include "../signal/SignalExtraction.h"
 #include "../common/HistogramUtils.h"
 #include "../common/constants.h"
 #include <TCanvas.h>
@@ -19,8 +18,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
-#include <iostream>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -32,10 +29,8 @@ namespace fs = std::filesystem;
 
 using namespace constants;
 using FitResult = SignalExtraction::FitResult;
-using FitSpectrum = SignalExtraction::FitSpectrum;
 using FitOptions = SignalExtraction::FitOptions;
 
-constexpr double NaN = std::numeric_limits<double>::quiet_NaN();
 bool Same(double a, double b)
 {
   return std::abs(a - b) < 1.e-7;
@@ -58,31 +53,6 @@ void SaveNumber(const char *key, double value)
   TParameter<double>(key, value).Write();
 }
 using rootio::Directory;
-
-struct Selection {
-  double ptLow, ptHigh, centLow, centHigh;
-};
-struct Bin {
-  Selection selection{};
-  double massLow = NaN, massHigh = NaN;
-  int status = -1, covarianceStatus = -1;
-  bool validFit = false, validYield = false;
-  SignalExtraction::EfficiencyResult mc;
-  std::vector<SignalExtraction::EfficiencyResult> ptEfficiencies;
-  Measurement raw{NaN, NaN}, corrected{NaN, NaN}, events{0.};
-  YieldValue yield{NaN, NaN, NaN};
-};
-struct Series {
-  TString name, sourceFile, sourceHistogram;
-  bool versusPt = true;
-  std::vector<double> edges;
-  std::vector<Bin> bins;
-  std::vector<double> integrationEdges;
-};
-struct Spectra {
-  std::vector<Series> series;
-  TString inputHistogram, mcUUID;
-};
 
 bool ReadFitPart(TDirectory &part, const FitOptions &settings,
                  const FitResult &fit, double pl, double ph, double cl, double ch)
@@ -574,101 +544,40 @@ void WriteYields(const TString &directory, const Spectra &spectra, TH1 &events, 
   Require(!output.TestBit(TFile::kWriteError), "Error writing yields.root");
 }
 
-// Collect new results separately so an interrupted fit leaves the previous analysis in place.
-struct YieldOutput {
-  fs::path target, staging;
-  TString rawFile, signalFile, directory;
-
-  explicit YieldOutput(const TString &folder)
-  {
-    target = fs::absolute(folder.Data()).lexically_normal();
-    const TString data = Canonical(input_data_file), mc = Canonical(input_signal_mc_file);
-    for (const auto *name : {"signal/result.root", "efficiency.root", "yields.root"}) {
-      const auto out = Canonical((target / name).c_str());
-      Require(out != data && out != mc, "Output would overwrite input " + out);
-    }
-    staging = target / (std::string(".yield-") + TUUID().AsString());
-    Require(fs::create_directories(staging), "Cannot create " + TString(staging.c_str()));
-    directory = staging.c_str();
-    rawFile = (target / "signal/result.root").c_str();
-    signalFile = directory + "/signal/result.root";
-  }
-
-  ~YieldOutput()
-  {
-    std::error_code ec;
-    fs::remove_all(staging, ec);
-  }
-
-  void Publish(std::vector<FitSpectrum> &spectra, bool reuseFits) const
-  {
-    if (!reuseFits)
-      Require(ReadFitWindows(signalFile, spectra), "Missing or invalid fitted counts in result.root");
-
-    std::vector<fs::path> files;
-    for (const auto &entry : fs::recursive_directory_iterator(staging))
-      if (entry.is_regular_file())
-        files.push_back(entry.path());
-    for (const auto &file : files) {
-      const auto dest = target / file.lexically_relative(staging);
-      fs::create_directories(dest.parent_path());
-      fs::rename(file, dest);
-    }
-  }
-};
-
-TString ReadPairHistograms(SignalExtraction &Jpsi)
+YieldOutput::YieldOutput(const TString &folder)
 {
-  using namespace constants;
-  Jpsi.setInputData(input_data_file);
-  Jpsi.SetPairInputPaths(SignalExtraction::PairInputPaths::ForCut(pair_cut));
-  return Jpsi.LikeSignHistogramName(); // Load all six channels and prepare the R-corrected background.
+  target = fs::absolute(folder.Data()).lexically_normal();
+  const TString data = Canonical(input_data_file), mc = Canonical(input_signal_mc_file);
+  for (const auto *name : {"signal/result.root", "efficiency.root", "yields.root"}) {
+    const auto out = Canonical((target / name).c_str());
+    Require(out != data && out != mc, "Output would overwrite input " + out);
+  }
+  staging = target / (std::string(".yield-") + TUUID().AsString());
+  Require(fs::create_directories(staging), "Cannot create " + TString(staging.c_str()));
+  directory = staging.c_str();
+  rawFile = (target / "signal/result.root").c_str();
+  signalFile = directory + "/signal/result.root";
 }
 
-SignalExtraction::HistogramInputPath ReadMCHistograms(SignalExtraction &Jpsi)
+YieldOutput::~YieldOutput()
 {
-  using namespace constants;
-  Jpsi.SetInputMC(input_signal_mc_file);
-  Jpsi.SetMCInputPath(pair_output, signal_mc_list, signal_mc_histogram);
-  return {pair_output, generated_list, generated_histogram};
+  std::error_code ec;
+  fs::remove_all(staging, ec);
 }
 
-// The signal file must be closed before YieldOutput validates and publishes it.
-void RunSteps(const TString &step, const YieldOutput &output,
-              std::vector<SignalExtraction::FitSpectrum> &spectra, bool reuseFits)
+void YieldOutput::Publish(std::vector<FitSpectrum> &spectra, bool reuseFits) const
 {
-  SignalExtraction Jpsi(reuseFits ? TString("") : output.signalFile);
-  const auto generated = ReadMCHistograms(Jpsi);
-  TString pairHistogram;
-  if (!reuseFits) {
-    pairHistogram = ReadPairHistograms(Jpsi);
-    Jpsi.FitLikeSignSpectra(spectra, output.directory + "/signal");
+  if (!reuseFits)
+    Require(ReadFitWindows(signalFile, spectra), "Missing or invalid fitted counts in result.root");
+
+  std::vector<fs::path> files;
+  for (const auto &entry : fs::recursive_directory_iterator(staging))
+    if (entry.is_regular_file())
+      files.push_back(entry.path());
+  for (const auto &file : files) {
+    const auto dest = target / file.lexically_relative(staging);
+    fs::create_directories(dest.parent_path());
+    fs::rename(file, dest);
   }
-  if (step == "signal") return;
-
-  // Correct each pT interval in its fitted counting window before summing.
-  auto results = CalculateEfficiency(Jpsi, spectra, generated, output.rawFile);
-  WriteEfficiency(output.directory, results);
-  if (step == "efficiency") return;
-
-  results.inputHistogram = pairHistogram;
-  auto events = Jpsi.ReadEventHistogram();
-  CalculateYields(results, *events);
-  WriteYields(output.directory, results, *events, output.target);
-}
-
-void Run(bool matched, const TString &step, const TString &outputDirectory)
-{
-  if (step != "yield" && step != "signal" && step != "efficiency")
-    throw std::invalid_argument("Choose yield, signal or efficiency");
-
-  const TString mode = matched ? "matched" : "current";
-  YieldOutput output(outputDirectory + "/yields/" + mode);
-  auto spectra = SignalExtraction::FitBinning(matched);
-  const bool reuseFits = step == "efficiency" && ReadFitWindows(output.rawFile, spectra);
-
-  RunSteps(step, output, spectra, reuseFits);
-  output.Publish(spectra, reuseFits);
-  std::cout << "Saved " << step << " results in " << output.target << std::endl;
 }
 } // namespace yields
