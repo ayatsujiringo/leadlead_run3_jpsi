@@ -21,6 +21,38 @@
 namespace systematics
 {
 namespace fs = std::filesystem;
+
+// Variations have equal weight, including small pulls. Subtract the average
+// variance difference once, after summing all squared shifts for this cut.
+TrackRMS CalculateBarlow(const TH1D &nominal, const std::vector<TH1D *> &variations, int bin)
+{
+  const long double y0 = nominal.GetBinContent(bin), s0 = nominal.GetBinError(bin);
+  if (!(y0 > 0.) || variations.empty())
+    throw std::runtime_error("Missing tracking reference or variations");
+
+  TrackRMS result{};
+  long double sumShift2 = 0., sumNoise2 = 0.;
+  for (const auto *variation : variations) {
+    const long double delta = variation->GetBinContent(bin) - y0;
+    const long double stat = variation->GetBinError(bin);
+    const long double sigma = std::sqrt(std::abs(stat - s0) * (stat + s0));
+    const long double shiftPct = 100 * delta / y0;
+    const long double noisePct = 100 * sigma / y0;
+    const double pull =
+        sigma > 0. ? double(delta / sigma) : std::numeric_limits<double>::quiet_NaN();
+    result.variations.push_back({double(shiftPct), double(noisePct), pull});
+    sumShift2 += shiftPct * shiftPct;
+    sumNoise2 += noisePct * noisePct;
+  }
+  if (!std::isfinite(sumShift2 + sumNoise2))
+    throw std::runtime_error("Invalid tracking yield or uncertainty");
+  const long double n = variations.size();
+  result.observedPct = std::sqrt(sumShift2 / n);
+  result.statisticalPct = std::sqrt(sumNoise2 / n);
+  result.correctedPct = std::sqrt(std::max(0.L, (sumShift2 - sumNoise2) / n));
+  return result;
+}
+
 namespace
 {
 using rootio::Get;
@@ -140,37 +172,6 @@ void ReadSignal(TDirectory &group, Spectrum &spectrum, size_t source)
   }
 }
 
-// Variations have equal weight, including small pulls. Subtract the average
-// variance difference once, after summing all squared shifts for this cut.
-TrackRMS CalculateTrackRMS(const TH1D &nominal, const std::vector<TH1D *> &variations, int bin)
-{
-  const long double y0 = nominal.GetBinContent(bin), s0 = nominal.GetBinError(bin);
-  if (!(y0 > 0.) || variations.empty())
-    throw std::runtime_error("Missing tracking reference or variations");
-
-  TrackRMS result{};
-  long double sumShift2 = 0., sumNoise2 = 0.;
-  for (const auto *variation : variations) {
-    const long double delta = variation->GetBinContent(bin) - y0;
-    const long double stat = variation->GetBinError(bin);
-    const long double sigma = std::sqrt(std::abs(stat - s0) * (stat + s0));
-    const long double shiftPct = 100 * delta / y0;
-    const long double noisePct = 100 * sigma / y0;
-    const double pull =
-        sigma > 0. ? double(delta / sigma) : std::numeric_limits<double>::quiet_NaN();
-    result.variations.push_back({double(shiftPct), double(noisePct), pull});
-    sumShift2 += shiftPct * shiftPct;
-    sumNoise2 += noisePct * noisePct;
-  }
-  if (!std::isfinite(sumShift2 + sumNoise2))
-    throw std::runtime_error("Invalid tracking yield or uncertainty");
-  const long double n = variations.size();
-  result.observedPct = std::sqrt(sumShift2 / n);
-  result.statisticalPct = std::sqrt(sumNoise2 / n);
-  result.correctedPct = std::sqrt(std::max(0.L, (sumShift2 - sumNoise2) / n));
-  return result;
-}
-
 TH1D &ReadCut(TDirectory &group, const SignalExtraction::FitSpectrum &s, const TString &name,
               const TString &tag)
 {
@@ -184,7 +185,8 @@ TH1D &ReadCut(TDirectory &group, const SignalExtraction::FitSpectrum &s, const T
   return ScanHistogram(group, path + "/yield", s.edges);
 }
 
-void ReadTracking(TDirectory &group, Spectrum &spectrum, size_t source, const TrackStudy &cut)
+void ReadTracking(TDirectory &group, Spectrum &spectrum, size_t source, const TrackStudy &cut,
+                  bool applyBarlow)
 {
   const auto &s = spectrum.selection;
   auto &nominal = ReadCut(group, s, "nominal", cut.nominal);
@@ -195,19 +197,23 @@ void ReadTracking(TDirectory &group, Spectrum &spectrum, size_t source, const Tr
   auto &rms = RelativeRMS(group, s);
   for (size_t i = 0; i < spectrum.bins.size(); ++i) {
     auto &track = spectrum.bins[i].tracks[source];
-    track = CalculateTrackRMS(nominal, variations, i + 1);
+    if (!applyBarlow) {
+      track.observedPct = 100. * rms.GetBinContent(i + 1);
+      continue;
+    }
+    track = CalculateBarlow(nominal, variations, i + 1);
     CheckSame(track.observedPct / 100., rms.GetBinContent(i + 1),
               cut.name + "/" + s.path + " observed RMS");
   }
 }
 
-void CombineErrors(Bin &bin)
+void CombineErrors(Bin &bin, bool applyBarlow)
 {
   const auto &s = bin.signalSources;
   bin.signal = std::hypot(s[0], s[1], s[2]);
   double tracking2 = 0.;
   for (const auto &track : bin.tracks) {
-    const double fraction = track.correctedPct / 100.;
+    const double fraction = track.Fraction(applyBarlow);
     tracking2 += fraction * fraction;
   }
   bin.tracking = std::sqrt(tracking2);
@@ -216,7 +222,8 @@ void CombineErrors(Bin &bin)
     throw std::runtime_error("Invalid yield or combined uncertainty");
 }
 
-Results ReadResults(bool matched, const fs::path &nominalPath, const fs::path &scans)
+Results ReadResults(bool matched, const fs::path &nominalPath, const fs::path &scans,
+                    const TrackStudies &cuts, bool applyBarlow)
 {
   TFile nominal(nominalPath.c_str(), "READ");
   CheckInput(nominal, !matched);
@@ -237,28 +244,29 @@ Results ReadResults(bool matched, const fs::path &nominalPath, const fs::path &s
     for (auto &s : results)
       ReadSignal(group, s, i);
   }
-  const auto cuts = TrackStudies();
   for (size_t i = 0; i < cuts.size(); ++i) {
     const auto &cut = cuts[i];
     TFile input((scans / (std::string(cut.name.Data()) + ".root")).c_str(), "READ");
     auto &group = ScanGroup(input, "track_sys/" + cut.name, !matched);
+    if (group.GetDirectory(Form("variation_%02zu", cut.variations.size() + 1)))
+      throw std::runtime_error("Variation list changed. Rerun " + std::string(cut.name.Data()));
     for (auto &s : results)
-      ReadTracking(group, s, i, cut);
+      ReadTracking(group, s, i, cut, applyBarlow);
   }
   for (auto &s : results)
     for (auto &bin : s.bins)
-      CombineErrors(bin);
+      CombineErrors(bin, applyBarlow);
   return results;
 }
 
-void WriteTable(const Results &results, const fs::path &path)
+void WriteTable(const Results &results, const fs::path &path, const TrackStudies &cuts, bool applyBarlow)
 {
   std::ofstream csv(path);
   csv.exceptions(std::ios::failbit | std::ios::badbit);
   csv << "axis,cent_low,cent_high,pt_low,pt_high,yield,stat,br";
   for (const auto &signal : signalStudies)
     csv << ',' << signal.group;
-  for (const auto &cut : TrackStudies())
+  for (const auto &cut : cuts)
     csv << ',' << cut.name;
   csv << ",signal,tracking,total\n" << std::setprecision(17);
   for (const auto &s : results) {
@@ -269,7 +277,7 @@ void WriteTable(const Results &results, const fs::path &path)
       for (double rms : bin.signalSources)
         csv << ',' << rms;
       for (const auto &track : bin.tracks)
-        csv << ',' << track.correctedPct / 100.;
+        csv << ',' << track.Fraction(applyBarlow);
       csv << ',' << bin.signal << ',' << bin.tracking << ',' << bin.total << '\n';
     }
   }
@@ -287,19 +295,19 @@ void CheckScan(const fs::path &path, const TString &groupName, const Binning &bi
     RelativeRMS(group, s);
 }
 
-void CombineSystematics(bool matched, const fs::path &output)
+void CombineSystematics(bool matched, const fs::path &output, const TrackStudies &cuts, bool applyBarlow)
 {
   TDirectory::TContext context;
   const std::string mode = matched ? "matched" : "current";
   const auto scans = output / "systematics" / mode;
-  const auto results = ReadResults(matched, output / "yields" / mode / "yields.root", scans);
-  const auto table = scans.parent_path() / (mode + "_bins.csv");
+  const auto results = ReadResults(matched, output / "yields" / mode / "yields.root", scans, cuts, applyBarlow);
+  const auto table = scans.parent_path() / (mode + (applyBarlow ? "_bins.csv" : "_bins_uncorrected.csv"));
   const auto stage = scans / TUUID().AsString();
   fs::create_directory(stage);
   try {
-    if (!matched)
-      WriteCurrentQA(results, stage);
-    WriteTable(results, stage / table.filename());
+    if (!matched && applyBarlow)
+      WriteCurrentQA(results, stage, cuts);
+    WriteTable(results, stage / table.filename(), cuts, applyBarlow);
     for (const auto &file : fs::directory_iterator(stage)) {
       if (file.path().filename() != table.filename())
         fs::rename(file.path(), scans / file.path().filename());

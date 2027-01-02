@@ -40,7 +40,7 @@ Replace `current` with `matched` for the corresponding targets. For instance, `m
 
 ### Calling the macros directly
 
-`runYield(matched, step, outputDirectory)` defaults to `false`, `"yield"` and `"../output"`. `runSystematics(matched, study, outputDirectory)` defaults to `false`, `"all"` and `"../output"`. The third argument points to the parent of `yields/` and `systematics/`. Use the same path for both macros and rebuild with `make` after changing the source.
+`runYield(matched, step, outputDirectory)` defaults to `false`, `"yield"` and `"../output"`. `runSystematics(matched, study, outputDirectory, applyBarlow)` defaults to `false`, `"all"`, `"../output"` and `true`. The fourth argument affects only DCA, TPC χ², the TPC cluster count and PID. See Section 5.2. The third argument points to the parent of `yields/` and `systematics/`. Use the same path for both macros and rebuild with `make` after changing the source.
 
 Each line below is a separate example. The last line assumes that the other six scans are also available. The `study` argument is case-sensitive and accepts any name in Section 5, `all` or `combine`.
 
@@ -128,7 +128,9 @@ Y        = C / (Nev × Δy × BR)
 
 ## 5. Combining seven sources of systematic uncertainty
 
-In [runSystematics.C](runSystematics.C), `RunScans` sends the first three studies to `RunSignalStudy` and the last four to `RunTrackStudy`. The settings live in [constants.h](common/constants.h) and [TrackStudies](systematics/Combination.h). Each study has its own nominal selection, excluded from the variation counts below.
+### 5.1 Run one study from the macro
+
+[runSystematics.C](runSystematics.C) lists all seven studies in execution order. Set `study` to one of the names below to run a single study. All seven use `SignalExtraction::FitBinning(matched, true)` with the same bin edges as the nominal yields in [constants.h](common/constants.h). The variation counts exclude the nominal point.
 
 | Study | Entry point | Variations |
 |---|---|---|
@@ -138,14 +140,34 @@ In [runSystematics.C](runSystematics.C), `RunScans` sends the first three studie
 | `DCA` | `CalculateTrackUncertainty` | 4. Starting from `Electron_DCAxy03_DCAz03`, change either xy or z from 03 to 02 or 04 |
 | `TPCkaisquare` | `CalculateTrackUncertainty` | 2. TPC χ² upper limits 3 and 5 |
 | `TPCncls` | `CalculateTrackUncertainty` | 4. TPC cluster requirements 70, 80, 100 and 110 |
-| `PID` | `CalculateTrackUncertainty` | 6. Two electron, two pion and two proton selection changes. See `TrackStudies` for the exact tags |
+| `PID` | `CalculateTrackUncertainty` | 6. Two electron, two pion and two proton selection changes. See `pid.variations` in the macro for all tags |
 
-[SystematicUncertainty.cpp](systematics/SystematicUncertainty.cpp) runs `RunScan → CalculateYield → CalculateFitYield → CalculateSpectrum`. Every selection repeats signal extraction, efficiency correction and event normalization, including the seven pT fits in every centrality integral. `WriteYieldRMS` writes `absoluteRMS`, `relativeRMS` and `ScanComplete`. The scan file is renamed into place after `CheckScan` passes.
+The first three studies call `loadfile(input_data_file, input_signal_mc_file)` and `LoadNominal(pair_cut, signal_mc_list)` and share the same input histograms. The counting window uses `mass_window_min_sys` and `mass_window_max_sys`. The fit range uses `fit_range_min_sys` and `fit_range_max_sys`. Index 0 is nominal. The `fit_residual_poly_sys` array contains only alternatives. `FitOptions` supplies the nominal model.
 
-[CombineSystematics](systematics/CombineSystematics.cpp) calls `ReadNominal` for the central values and errors from `yields.root`. `ReadSignal` checks the nominal points and RMS values of the three signal scans. `ReadTracking` verifies selection tags. `CalculateTrackRMS` uses each study's own reference Y₀ and statistical error σ₀, together with each variation Yᵥ and σᵥ. The mean gives equal weight to every non-nominal variation.
+For the last four studies, edit `dca`, `tpcChi2`, `tpcNcls` and `pid` near the top of the macro. Each lists a study name, nominal tag and variation tags in order. For example, `root -l -b -q 'runSystematics.C(false,"PID")'` executes this block.
+
+```cpp
+track_sys scan(temp.c_str(), trackGen, bins);
+scan.loadfile(input_pid, input_pid_mc);
+scan.LoadNominal(pid.nominal);
+scan.LoadVariations(pid.variations);
+scan.CalculateTrackUncertainty(pid.name);
+if (applyBarlow) scan.BarlowTest();
+scan.SaveScan(dir / "PID.root");
+```
+
+1. `loadfile` opens the data and MC files and reads the event and generated-pair histograms. `LoadNominal` and `LoadVariations` look up and check all six data channels and the reconstructed MC histogram for each tag. See Section 3 for paths. The first variation becomes `variation_01`.
+2. In [SystematicUncertainty.cpp](systematics/SystematicUncertainty.cpp), `RunScan → CalculateYield → CalculateFitYield → CalculateSpectrum` repeats the fits, efficiency correction and event normalization for each selection, including all seven pT subfits per centrality interval. `WriteYieldRMS` saves `absoluteRMS`, `relativeRMS` and the `ScanComplete` flag.
+3. `BarlowTest()` uses the yields and statistical errors from this scan without refitting. `SaveScan` closes the file and calls `CheckScan` before renaming the temporary file to `systematics/current/PID.root`. A single study ends here.
+
+### 5.2 Optional Barlow pulls and variance subtraction
+
+`CalculateBarlow` in [CombineSystematics.cpp](systematics/CombineSystematics.cpp) operates on a single bin. It uses the study's nominal yield Y₀ and statistical error σ₀ together with each variation Yᵥ and σᵥ. The mean gives every non-nominal variation equal weight.
 
 ```text
 δᵥ        = (Yᵥ − Y₀) / Y₀
+σΔᵥ       = √|σᵥ² − σ₀²|
+pullᵥ     = (Yᵥ − Y₀) / σΔᵥ
 RMSobs²   = mean(δᵥ²)
 RMSstat²  = mean(|σᵥ² − σ₀²| / Y₀²)
 RMSexcess = √max(0, RMSobs² − RMSstat²)
@@ -154,7 +176,32 @@ tracking  = √(DCA² + TPCkaisquare² + TPCncls² + PID²)
 total     = hypot(signal, tracking)
 ```
 
-Signal sources use RMSobs relative to the nominal selection. Each tracking or PID source uses RMSexcess. The absolute variance difference estimates statistical fluctuations. Subtract the averages and apply the zero floor once. `barlow_pull` is diagnostic. All variations contribute. `CombineErrors` treats the sources as uncorrelated, `WriteTable` writes the final table and `WriteCurrentQA` saves the extra diagnostics for current.
+The three signal studies always use RMSobs. The other four default to RMSexcess. [Barlow derives the variance difference](https://arxiv.org/pdf/hep-ex/0207026#page=10) for the means of a sample and its subset. Here it approximates correlated fluctuations in refitted, efficiency-corrected yields. This project subtracts the mean statistical variance from the mean squared shift and applies the zero floor once per group. **There is no pull cut.** If σΔᵥ is zero, the pull is `NaN` and the variation still contributes to the RMS.
+
+**Inspect one study.** In `PID.root`, start from `track_sys/PID/`. Use a path such as `pT/cent_0_90` for `<spectrum>`. Both modes save the observed RMS. Enabling the test adds the pull and corrected RMS.
+
+| Path within the group | Quantity |
+|---|---|
+| `variation_01/<spectrum>/barlow_pull` | Signed, dimensionless pull for the first variation |
+| `yield_systematics/<spectrum>/relativeRMS` | Observed relative RMS as a fraction |
+| `yield_systematics/<spectrum>/correctedRelativeRMS` | Corrected relative RMS of the group as a fraction |
+
+**Worked example.** In the `current` 0–90% bin at 0–1 GeV/c, TPC χ² limits of 3 and 5 give pulls of +1.337 and −0.207. Each variation has half the weight. The relative RMS falls from 0.7014% to 0.4621%, giving `0.00462077` in the corrected `TPCkaisquare` column.
+
+### 5.3 Compare both choices without refitting
+
+Once `yields.root` and all seven scan files for one mode are present, run the following two commands.
+
+```bash
+root -l -b -q 'runSystematics.C(false,"combine","../output",true)'
+root -l -b -q 'runSystematics.C(false,"combine","../output",false)'
+```
+
+`ReadNominal` reads central values and errors from `yields.root`. `ReadSignal` checks the three signal references and RMS values. `ReadTracking` verifies the tags and binning. With the correction enabled, the combination recomputes it once from the original `yield` histograms and statistical errors. This allows older scan files and avoids double subtraction. With the correction disabled, it uses `relativeRMS` directly. `CombineErrors` treats the seven sources as uncorrelated. `WriteTable` writes `systematics/current_bins.csv` and `systematics/current_bins_uncorrected.csv`, respectively. For `matched`, set the first argument to `true`.
+
+`combine` leaves the scan files unchanged. Its fourth argument selects the correction independently, even for scans run without `BarlowTest()`. Rerun a study with the test enabled to add the new histograms to its ROOT file. Rerunning it with `false` replaces the file and keeps only the original RMS histograms. Use separate output directories to retain both versions of a scan.
+
+**What does [SystematicsQA.cpp](systematics/SystematicsQA.cpp) do?** The combination calls `WriteCurrentQA` only for `current` with the correction enabled. `WriteSignalQA` plots the signal extraction uncertainty band. `WriteTrackingQA` saves each variation's shift, statistical fluctuation and pull, the RMS values of each study, four PDFs and two percentage tables. See Section 6 for filenames. Combining with the correction disabled leaves those diagnostics unchanged.
 
 **Units matter.** `yield`, `stat` and `br` are absolute values. All columns from `mass_window` through `total` are fractions. For 0–90% and 8–10 GeV/c, `total = 0.108187` means 10.82%. Multiply this number by `abs(yield)` for the absolute systematic uncertainty. Report the statistical and BR uncertainties separately.
 
@@ -189,7 +236,7 @@ d->Get<TCanvas>("fit_canvas")->Draw();
 
 ## 7. Changing settings and troubleshooting
 
-- **Change one cut.** Edit the tags in [Combination.h](systematics/Combination.h) and confirm that both data and MC contain the new selections. With all other inputs and settings unchanged, run `make scan-current-PID` followed by `make combine-current`. Repeat for matched when applicable.
+- **Change one cut.** Edit the tags near the top of [runSystematics.C](runSystematics.C) and confirm that both data and MC contain the new selections. With all other inputs and settings unchanged, run `make scan-current-PID` followed by `make combine-current`. Repeat for matched when applicable.
 - **A saved fit is rejected.** `ReadFitWindows → ReadFitSeries → ReadFitPart / ReadPtCounts` checks paths, edges, windows and subfits. Run the complete mode when replacing an input file in place.
 - **The combination fails.** Start with the file and object path after `failed`. Rerun the affected study if a file is missing or incomplete. For `Incompatible pT integration`, check `CentralityPtCorrection` and run `make current` to refresh the set. Updating a CSV alone leaves the ROOT inputs unchanged.
 - **Unexpected output.** [RootIO.h](common/RootIO.h) centralizes reads and writes of required objects. The combination checks completion markers, binning, selection tags, nominal values and RMS values. The program stages scans and final tables before replacing the corresponding files. After an interrupted sequence, verify that all files belong to the same configuration.
@@ -234,6 +281,16 @@ In a centrality row, `SetEffectiveEfficiency` reports `efficiency = ΣSᵢ / C`.
 | [FuncLib.h](signal/FuncLib.h) and [HistogramManager.cpp](signal/HistogramManager.cpp) | Model functions, legacy projections and graphics. The older `PerformProject2DTo1D` uses `FindBin` for the upper bound. Check inclusion at exact bin edges |
 
 ## 10. Regression record
+
+### 10.1 Explicit study blocks and the Barlow switch
+
+The updated code and the [previous snapshot](../backup/before_explicit_systematics_macro_20270102_184422/) ran `make -j5 run` in separate directories on identical inputs. The default enables the correction.
+
+- Across both modes, the original 196,270 keys in 22 ROOT files had identical types and checked values, including 2,940 fits. All 2,298 values in six CSV files matched exactly. All 114 PNGs and 119 PDFs matched pixel by pixel, with PDFs rendered at 90 dpi.
+- An independent calculation from nominal and varied yields and statistical uncertainties verified all 480 pulls and 120 corrected RMS values. All 232 variations with absolute pulls at or below 1 contributed. The corrected and uncorrected tables each passed checks for all 30 rows.
+- Additional tests covered a zero pull denominator, the zero floor after subtraction, combining older files, disabling the test for PID and changing tags. Removing a PID variation required a new scan. A missing tag left the previous file intact.
+
+### 10.2 Earlier C++ integration and pT-dependent correction
 
 The [complete pre-refactoring source snapshot](../backup/before_cpp_integration_20261228_181307/src/) already includes the pT-dependent correction. Both versions ran `make -j5 run` on the same inputs in separate directories. The comparison normalized only output path prefixes, keeping input paths, uncertainties, binning and object names. Test products were kept outside the project.
 

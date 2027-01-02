@@ -3,6 +3,7 @@
 #include "../signal/SignalExtraction.h"
 #include "../common/constants.h"
 #include <TH1D.h>
+#include <filesystem>
 #include <memory>
 #include <vector>
 
@@ -16,14 +17,22 @@ public:
   void setInputData(const TString &fileName) override;
   void loadfile(const TString &dataFile, const TString &mcFile);
 
+  void LoadNominal(const TString &tag, const TString &mcList = "");
+  void SaveScan(const std::filesystem::path &target);
+
   // Index 0 is the nominal selection. The bin errors contain statistical uncertainties.
   virtual YieldSpectra CalculateYield(std::size_t variation = 0) = 0;
 
 protected:
+  void LoadSelection(const TString &tag, const TString &mcList);
   // The scan includes the nominal selection at index zero.
   void RunScan(const TString &sourceName, std::size_t selectionCount);
   YieldSpectra CalculateFitYield(FitOptions options, const TString &sourceName, std::size_t variation,
                                 const TString &cutTag = "");
+
+  const std::vector<FitSpectrum> spectra;
+  TString nominalTag;
+  std::vector<YieldSpectra> scanYields;
 
 private:
   std::unique_ptr<TH1D> CalculateSpectrum(TDirectory &series, const FitSpectrum &spectrum,
@@ -31,7 +40,7 @@ private:
   void WriteYieldRMS(const TString &sourceName, const std::vector<YieldSpectra> &yields);
 
   const HistogramInputPath generatedPairs;
-  const std::vector<FitSpectrum> spectra;
+  TString completedGroup;
   std::unique_ptr<TH1> eventCentrality;
 };
 
@@ -67,11 +76,11 @@ class track_sys : public SystematicUncertainty
 public:
   using SystematicUncertainty::SystematicUncertainty;
   YieldSpectra CalculateYield(std::size_t variation = 0) override;
-  void CalculateTrackUncertainty(const TString &name, const TString &nominal,
-                                 const std::vector<TString> &variations);
+  void LoadVariations(const std::vector<TString> &variations);
+  void CalculateTrackUncertainty(const TString &name);
+  void BarlowTest();
 
 private:
-  void validateSelection(const TString &tag);
   TString cutName;
   std::vector<TString> tags;
 };

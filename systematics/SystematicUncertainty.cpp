@@ -1,13 +1,16 @@
 #include "SystematicUncertainty.h"
+#include "Combination.h"
 #include "../common/RootIO.h"
 #include "../efficiency/ComputeYields.h"
 
 #include <TDirectory.h>
+#include <TFile.h>
 #include <TH3.h>
 #include <THnBase.h>
 #include <TNamed.h>
 #include <TParameter.h>
 #include <cmath>
+#include <iostream>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -52,8 +55,8 @@ TString RecoList(const TString &tag)
 SystematicUncertainty::SystematicUncertainty(const TString &output, const TString &generatedHistogram,
                                            std::vector<FitSpectrum> binning)
     : SignalExtraction(output),
-      generatedPairs{constants::pair_output, constants::generated_list, generatedHistogram},
-      spectra(std::move(binning))
+      spectra(std::move(binning)),
+      generatedPairs{constants::pair_output, constants::generated_list, generatedHistogram}
 {
   if (spectra.empty()) throw std::invalid_argument("Empty systematic binning");
   bool integrate = false;
@@ -82,9 +85,6 @@ void SystematicUncertainty::loadfile(const TString &dataFile, const TString &mcF
 {
   SetInputMC(mcFile);
   setInputData(dataFile);
-  // Track and PID studies replace these nominal paths for each of their selections.
-  SetPairInputPaths(PairInputPaths::ForCut(constants::pair_cut));
-  SetMCInputPath(constants::pair_output, constants::signal_mc_list, constants::signal_mc_histogram);
 
   // The two generated samples have different axis orders and pT granularity.
   auto *generated = MCInputObject(generatedPairs);
@@ -96,21 +96,59 @@ void SystematicUncertainty::loadfile(const TString &dataFile, const TString &mcF
                              std::string(generatedPairs.FullName().Data()));
 }
 
+void SystematicUncertainty::LoadSelection(const TString &tag, const TString &mcList)
+{
+  if (tag.IsNull()) throw std::invalid_argument("Missing track cut tag");
+  const auto paths = PairInputPaths::ForCut(tag);
+  for (const auto *path : paths.Channels()) {
+    if (!dynamic_cast<THnBase *>(DataInputObject(*path)))
+      throw std::runtime_error("Missing data histogram " + std::string(path->FullName().Data()));
+  }
+  const HistogramInputPath path{constants::pair_output, mcList, constants::signal_mc_histogram};
+  auto *matched = dynamic_cast<THnBase *>(MCInputObject(path));
+  if (!matched || (matched->GetNdimensions() != 3 && matched->GetNdimensions() != 4))
+    throw std::runtime_error("Expected reconstructed MC (mass,pT,centrality[,y]) at " +
+                             std::string(path.FullName().Data()));
+}
+
+void SystematicUncertainty::LoadNominal(const TString &tag, const TString &mcList)
+{
+  const auto list = mcList.IsNull() ? RecoList(tag) : mcList;
+  LoadSelection(tag, list);
+  SetPairInputPaths(PairInputPaths::ForCut(tag));
+  SetMCInputPath(constants::pair_output, list, constants::signal_mc_histogram);
+  nominalTag = tag;
+}
+
 void SystematicUncertainty::RunScan(const TString &sourceName, std::size_t selectionCount)
 {
   if (selectionCount < 2)
     throw std::invalid_argument("A scan needs a nominal selection and at least one variation");
-  std::vector<YieldSpectra> yields;
-  yields.reserve(selectionCount);
+  scanYields.clear();
+  scanYields.reserve(selectionCount);
   for (std::size_t i = 0; i < selectionCount; ++i)
-    yields.push_back(CalculateYield(i));
-  WriteYieldRMS(sourceName, yields);
+    scanYields.push_back(CalculateYield(i));
+  WriteYieldRMS(sourceName, scanYields);
+  completedGroup = sourceName;
+}
+
+void SystematicUncertainty::SaveScan(const std::filesystem::path &target)
+{
+  auto &file = OutputRootFile();
+  const std::filesystem::path temporary = file.GetName();
+  file.Close();
+  if (file.TestBit(TFile::kWriteError))
+    throw std::runtime_error("Cannot write " + target.string());
+  systematics::CheckScan(temporary, completedGroup, spectra);
+  std::filesystem::rename(temporary, target);
+  std::cout << "Saved " << target << std::endl;
 }
 
 SystematicUncertainty::YieldSpectra SystematicUncertainty::CalculateFitYield(
     FitOptions options, const TString &sourceName, std::size_t variation, const TString &cutTag)
 {
-  if (!eventCentrality) throw std::logic_error("Load the data and MC files before calculating yields");
+  if (!eventCentrality || nominalTag.IsNull())
+    throw std::logic_error("Call loadfile and LoadNominal before calculating yields");
 
   TDirectory::TContext context;
   auto &source = Directory(OutputRootFile(), sourceName);
@@ -210,21 +248,6 @@ void residual_bkg::CalculateResidualbkgUncertainty()
   RunScan("residual_bkg", 1 + std::size(constants::fit_residual_poly_sys));
 }
 
-void track_sys::validateSelection(const TString &tag)
-{
-  if (tag.IsNull()) throw std::invalid_argument("Missing track cut tag");
-  const auto paths = PairInputPaths::ForCut(tag);
-  for (const auto *path : paths.Channels()) {
-    if (!dynamic_cast<THnBase *>(DataInputObject(*path)))
-      throw std::runtime_error("Missing data histogram " + std::string(path->FullName().Data()));
-  }
-  const HistogramInputPath path{constants::pair_output, RecoList(tag), constants::signal_mc_histogram};
-  auto *matched = dynamic_cast<THnBase *>(MCInputObject(path));
-  if (!matched || (matched->GetNdimensions() != 3 && matched->GetNdimensions() != 4))
-    throw std::runtime_error("Expected reconstructed MC (mass,pT,centrality[,y]) at " +
-                             std::string(path.FullName().Data()));
-}
-
 SystematicUncertainty::YieldSpectra track_sys::CalculateYield(std::size_t variation)
 {
   const auto &tag = tags.at(variation);
@@ -233,29 +256,65 @@ SystematicUncertainty::YieldSpectra track_sys::CalculateYield(std::size_t variat
   return CalculateFitYield({}, "track_sys/" + cutName, variation, tag);
 }
 
-void track_sys::CalculateTrackUncertainty(const TString &name, const TString &nominal,
-                                          const std::vector<TString> &variations)
+void track_sys::LoadVariations(const std::vector<TString> &variations)
 {
-  if (!InputData || variations.empty())
-    throw std::logic_error("Load the track files and specify at least one variation");
+  if (nominalTag.IsNull() || variations.empty())
+    throw std::logic_error("Load a nominal selection and specify at least one variation");
+  tags = {nominalTag};
+  std::set<TString> unique{nominalTag};
+  for (const auto &tag : variations) {
+    if (!unique.insert(tag).second)
+      throw std::invalid_argument("Duplicate track cut: " + std::string(tag.Data()));
+    LoadSelection(tag, RecoList(tag));
+    tags.push_back(tag);
+  }
+}
+
+void track_sys::CalculateTrackUncertainty(const TString &name)
+{
   const std::string group(name.Data());
   if (group.empty() || group == "." || group == ".." || group.find_first_of("/;*?[]") != std::string::npos)
     throw std::invalid_argument("Track cut name must be a single ROOT directory name");
-
-  // Validate the whole list before deleting a previously saved scan.
-  std::vector<TString> selections{nominal};
-  selections.insert(selections.end(), variations.begin(), variations.end());
-  std::set<TString> unique;
-  for (const auto &tag : selections) {
-    if (!unique.insert(tag).second)
-      throw std::invalid_argument("Duplicate track cut: " + std::string(tag.Data()));
-    validateSelection(tag);
-  }
-  tags = std::move(selections);
   cutName = name;
   TDirectory::TContext context;
   Directory(OutputRootFile(), "track_sys").Delete(cutName + ";*");
   RunScan("track_sys/" + cutName, tags.size());
+}
+
+void track_sys::BarlowTest()
+{
+  if (scanYields.empty()) throw std::logic_error("Calculate the track uncertainty before BarlowTest");
+  TDirectory::TContext context(nullptr);
+  auto &group = Directory(OutputRootFile(), "track_sys/" + cutName);
+  for (std::size_t i = 0; i < spectra.size(); ++i) {
+    const auto &nominal = *scanYields.front()[i];
+    std::vector<TH1D *> variations;
+    for (std::size_t v = 1; v < scanYields.size(); ++v)
+      variations.push_back(scanYields[v][i].get());
+
+    TH1D corrected(nominal);
+    corrected.Reset();
+    corrected.SetName("correctedRelativeRMS");
+    corrected.GetYaxis()->SetTitle("Corrected relative RMS");
+    std::vector<TH1D> pulls(variations.size(), corrected);
+    for (auto &pull : pulls) {
+      pull.SetName("barlow_pull");
+      pull.GetYaxis()->SetTitle("Barlow pull");
+    }
+
+    // All variations enter the same variance subtraction, regardless of pull.
+    for (int bin = 1; bin <= nominal.GetNbinsX(); ++bin) {
+      const auto rms = systematics::CalculateBarlow(nominal, variations, bin);
+      corrected.SetBinContent(bin, rms.correctedPct / 100.);
+      for (std::size_t v = 0; v < pulls.size(); ++v)
+        pulls[v].SetBinContent(bin, rms.variations[v].pull);
+    }
+    Save(Directory(group, "yield_systematics/" + spectra[i].path), corrected);
+    for (std::size_t v = 0; v < pulls.size(); ++v) {
+      const TString path = TString::Format("variation_%02zu/", v + 1) + spectra[i].path;
+      Save(Directory(group, path), pulls[v]);
+    }
+  }
 }
 
 void SystematicUncertainty::WriteYieldRMS(const TString &sourceName, const std::vector<YieldSpectra> &yields)

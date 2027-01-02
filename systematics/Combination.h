@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../signal/SignalExtraction.h"
+#include <TH1D.h>
 #include <array>
 #include <cmath>
 #include <filesystem>
@@ -16,39 +17,12 @@ struct SignalStudy {
 inline const std::array<SignalStudy, 3> signalStudies{
     {{"masswindow", "mass_window"}, {"fitrange", "fit_range"}, {"residualbkg", "residual_bkg"}}};
 
+// The macro supplies the same tags to the scans, the combination and the QA plots.
 struct TrackStudy {
-  TString name, data, mc, nominal;
+  TString name, nominal;
   std::vector<TString> variations;
 };
-
-// The order of these studies is also the column order of the final CSV.
-inline std::array<TrackStudy, 4> TrackStudies()
-{
-  using namespace constants;
-  return {
-      {{"DCA",
-        input_dca,
-        input_dca_mc,
-        "Electron_DCAxy03_DCAz03",
-        {"Electron_DCAxy02_DCAz03", "Electron_DCAxy04_DCAz03", "Electron_DCAxy03_DCAz02",
-         "Electron_DCAxy03_DCAz04"}},
-       {"TPCkaisquare",
-        input_tpc_chi2,
-        input_tpc_chi2_mc,
-        pair_cut,
-        {"Electron_TPCchi2Max3", "Electron_TPCchi2Max5"}},
-       {"TPCncls",
-        input_tpc_ncls,
-        input_tpc_ncls_mc,
-        pair_cut,
-        {"Electron_TPCncls70", "Electron_TPCncls80", "Electron_TPCncls100", "Electron_TPCncls110"}},
-       {"PID",
-        input_pid,
-        input_pid_mc,
-        pair_cut,
-        {"Electron_PID_ElMinNeg2p5", "Electron_PID_ElMinNeg1p5", "Electron_PID_PiMin3p5_2p5",
-         "Electron_PID_PiMin4p5_3p5", "Electron_PID_PrMin3p0", "Electron_PID_PrMin4p0"}}}};
-}
+using TrackStudies = std::array<TrackStudy, 4>;
 
 struct Variation {
   double shiftPct, noisePct, pull;
@@ -57,6 +31,7 @@ struct Variation {
 struct TrackRMS {
   double observedPct, statisticalPct, correctedPct;
   std::vector<Variation> variations;
+  double Fraction(bool applyBarlow) const { return (applyBarlow ? correctedPct : observedPct) / 100.; }
 };
 
 // The scan also reports the signal band as a pT density in signalextraction.root.
@@ -89,7 +64,9 @@ struct Spectrum {
 
 using Results = std::vector<Spectrum>;
 
+TrackRMS CalculateBarlow(const TH1D &nominal, const std::vector<TH1D *> &variations, int bin);
 void CheckScan(const std::filesystem::path &path, const TString &group, const Binning &binning);
-void WriteCurrentQA(const Results &results, const std::filesystem::path &directory);
-void CombineSystematics(bool matched, const std::filesystem::path &output);
+void WriteCurrentQA(const Results &results, const std::filesystem::path &directory, const TrackStudies &cuts);
+void CombineSystematics(bool matched, const std::filesystem::path &output, const TrackStudies &cuts,
+                        bool applyBarlow = true);
 } // namespace systematics

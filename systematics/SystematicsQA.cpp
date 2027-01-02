@@ -261,9 +261,8 @@ void WriteProjection(TDirectory &cutDir, const Projection &view, size_t index,
 // Preserve the original DCA, PID, TPC chi2, TPC cluster order of the percent tables.
 constexpr std::array<size_t, 4> reportOrder{0, 3, 1, 2};
 
-void WritePercentTable(const Projection &view, const fs::path &folder)
+void WritePercentTable(const Projection &view, const fs::path &folder, const TrackStudies &cuts)
 {
-  const auto cuts = TrackStudies();
   std::ofstream csv(folder / ("corrected_" + view.axis + ".csv"));
   csv.exceptions(std::ios::failbit | std::ios::badbit);
   csv << view.axis << "_low," << view.axis << "_high";
@@ -279,9 +278,8 @@ void WritePercentTable(const Projection &view, const fs::path &folder)
   csv.close();
 }
 
-void WriteTrackingQA(const Results &results, const fs::path &folder)
+void WriteTrackingQA(const Results &results, const fs::path &folder, const TrackStudies &cuts)
 {
-  const auto cuts = TrackStudies();
   const auto views = CurrentProjections(results);
   TFile output((folder / "corrected_track_sys.root").c_str(), "RECREATE");
   TDirectory::TContext context(nullptr);
@@ -304,13 +302,13 @@ void WriteTrackingQA(const Results &results, const fs::path &folder)
   if (output.TestBit(TFile::kWriteError))
     throw std::runtime_error("Failed to write corrected_track_sys.root");
   for (const auto &view : views)
-    WritePercentTable(view, folder);
+    WritePercentTable(view, folder, cuts);
 }
 } // namespace
 
-void WriteCurrentQA(const Results &results, const fs::path &directory)
+void WriteCurrentQA(const Results &results, const fs::path &directory, const TrackStudies &cuts)
 {
   WriteSignalQA(results, directory);
-  WriteTrackingQA(results, directory);
+  WriteTrackingQA(results, directory, cuts);
 }
 } // namespace systematics
